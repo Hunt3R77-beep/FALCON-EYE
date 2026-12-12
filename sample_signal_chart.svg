@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="460" viewBox="0 0 720 460">
+  <defs><linearGradient id="bg" x2="0" y2="1"><stop stop-color="#151d29"/><stop offset="1" stop-color="#090e15"/></linearGradient></defs>
+  <rect width="720" height="460" rx="24" fill="url(#bg)"/><rect x="12" y="12" width="696" height="436" rx="18" fill="none" stroke="#2c3c4b"/>
+  <text x="38" y="52" font-family="Arial,sans-serif" font-size="23" font-weight="700" fill="#eef6ff">FALCON EYE SIGNAL</text>
+  <text x="38" y="81" font-family="Arial,sans-serif" font-size="14" fill="#9aabba">EUR/USD (OTC) · QUOTEX · M1</text>
+  <rect x="554" y="29" width="126" height="40" rx="20" fill="#063b32" stroke="#00d9a2"/>
+  <text x="617" y="55" text-anchor="middle" font-family="Arial,sans-serif" font-size="18" font-weight="700" fill="#55efbd">CALL ↑</text>
+  <g stroke="#293846" stroke-width="1"><path d="M55 120H670M55 190H670M55 260H670M55 330H670M55 400H670"/></g>
+  <g font-family="Arial,sans-serif" font-size="12" fill="#71869a"><text x="662" y="115">1.0842</text><text x="662" y="185">1.0836</text><text x="662" y="255">1.0830</text><text x="662" y="325">1.0824</text><text x="662" y="395">1.0818</text></g>
+  <g stroke-width="2">
+    <path d="M80 194V226" stroke="#14d6a0"/><rect x="72" y="203" width="16" height="17" rx="2" fill="#14d6a0"/>
+    <path d="M115 178V215" stroke="#f05b72"/><rect x="107" y="184" width="16" height="21" rx="2" fill="#f05b72"/>
+    <path d="M150 174V207" stroke="#14d6a0"/><rect x="142" y="179" width="16" height="18" rx="2" fill="#14d6a0"/>
+    <path d="M185 169V207" stroke="#f05b72"/><rect x="177" y="177" width="16" height="22" rx="2" fill="#f05b72"/>
+    <path d="M220 151V192" stroke="#14d6a0"/><rect x="212" y="159" width="16" height="25" rx="2" fill="#14d6a0"/>
+    <path d="M255 143V180" stroke="#f05b72"/><rect x="247" y="151" width="16" height="21" rx="2" fill="#f05b72"/>
+    <path d="M290 142V178" stroke="#14d6a0"/><rect x="282" y="147" width="16" height="23" rx="2" fill="#14d6a0"/>
+    <path d="M325 128V164" stroke="#14d6a0"/><rect x="317" y="134" width="16" height="24" rx="2" fill="#14d6a0"/>
+    <path d="M360 130V169" stroke="#f05b72"/><rect x="352" y="137" width="16" height="23" rx="2" fill="#f05b72"/>
+    <path d="M395 115V154" stroke="#14d6a0"/><rect x="387" y="120" width="16" height="25" rx="2" fill="#14d6a0"/>
+    <path d="M430 110V143" stroke="#14d6a0"/><rect x="422" y="116" width="16" height="19" rx="2" fill="#14d6a0"/>
+    <path d="M465 99V137" stroke="#f05b72"/><rect x="457" y="108" width="16" height="20" rx="2" fill="#f05b72"/>
+    <path d="M500 96V129" stroke="#14d6a0"/><rect x="492" y="101" width="16" height="19" rx="2" fill="#14d6a0"/>
+    <path d="M535 84V119" stroke="#14d6a0"/><rect x="527" y="90" width="16" height="22" rx="2" fill="#14d6a0"/>
+    <path d="M570 78V113" stroke="#14d6a0"/><rect x="562" y="84" width="16" height="21" rx="2" fill="#14d6a0"/>
+  </g>
+  <path d="M55 234 C110 222 140 239 190 212 S260 198 310 183 S380 188 430 154 S500 154 555 125 S610 126 650 98" fill="none" stroke="#65a9ff" stroke-width="2" opacity=".9"/>
+  <line x1="55" y1="170" x2="650" y2="170" stroke="#ffc857" stroke-width="1.5" stroke-dasharray="7 6"/>
+  <rect x="56" y="132" width="180" height="28" rx="7" fill="#392f18"/><text x="67" y="151" font-family="Arial,sans-serif" font-size="12" fill="#ffd777">ENTRY · 10:26 · PAYOUT 92%</text>
+  <g font-family="Arial,sans-serif" font-size="12" fill="#71869a"><text x="55" y="425">10:15</text><text x="280" y="425">10:20</text><text x="515" y="425">10:25</text></g>
+  <rect x="500" y="374" width="150" height="36" rx="18" fill="#092e28" stroke="#00d9a2"/><text x="575" y="398" text-anchor="middle" font-family="Arial,sans-serif" font-size="13" font-weight="700" fill="#55efbd">60 SEC EXPIRY</text>
+</svg>

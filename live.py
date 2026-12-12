@@ -1,0 +1,279 @@
+"""Live broadcasting: signals posted time by time to a connected channel (no Telegram code here)."""
+
+import json
+import os
+import re
+from datetime import datetime, timedelta
+
+import signals
+import storage
+
+LIVE_DB = storage.file_path("LIVE_DB", "live_db.json")
+LEAD_SECONDS = int(os.getenv("LIVE_LEAD_SECONDS", "60"))   # post this long BEFORE the entry candle opens
+LATE_GRACE = int(os.getenv("LIVE_LATE_GRACE", "15"))       # missed post time: still send if entry is >= this far away
+KEEP_DAYS = 7
+RESULT_RETRIES = int(os.getenv("LIVE_RESULT_RETRIES", "8"))          # re-checks while the feed catches up
+RESULT_RETRY_SECONDS = int(os.getenv("LIVE_RESULT_RETRY_SECONDS", "15"))
+SESSION_START_STICKER = os.getenv("LIVE_SESSION_START_STICKER", "").strip()
+SESSION_CLOSE_STICKER = os.getenv("LIVE_SESSION_CLOSE_STICKER", "").strip()
+LIVE_STICKERS = {
+    "call": os.getenv("LIVE_STICKER_CALL", "").strip(),
+    "call_mtg": os.getenv("LIVE_STICKER_CALL_MTG", "").strip(),
+    "put": os.getenv("LIVE_STICKER_PUT", "").strip(),
+    "put_mtg": os.getenv("LIVE_STICKER_PUT_MTG", "").strip(),
+    "tie": os.getenv("LIVE_STICKER_TIE", "").strip(),
+    "direct_win": os.getenv("LIVE_STICKER_DIRECT_WIN", "").strip(),
+    "mtg_win": os.getenv("LIVE_STICKER_MTG_WIN", "").strip(),
+    "lose": os.getenv("LIVE_STICKER_LOSE", "").strip(),
+}
+
+
+def _load() -> dict:
+    try:
+        return json.load(open(LIVE_DB))
+    except Exception:
+        return {}
+
+
+def _save(db: dict) -> None:
+    json.dump(db, open(LIVE_DB, "w"))
+
+
+def create_session(user_id: int, channel_id: int, channel_title: str, sigs: list, meta: dict | None = None) -> int:
+    db = _load()
+    now = signals.now_feed()
+    for k in [k for k, v in db.items() if k != "_next" and
+              datetime.fromisoformat(v["created"]) < now - timedelta(days=KEEP_DAYS)]:
+        del db[k]                                              # tidy old sessions
+    sid = db.get("_next", 1)
+    db["_next"] = sid + 1
+    items = []
+    for s in sorted(sigs, key=lambda x: x.entry):
+        entry = datetime.fromisoformat(s.entry)
+        items.append({"pair": s.pair, "name": s.name or s.pair, "side": s.side, "entry": s.entry,
+                      "broker": getattr(s, "broker", "quotex"), "payout": s.payout,
+                      "post_at": (entry - timedelta(seconds=LEAD_SECONDS)).isoformat(), "status": "pending",
+                      "result": None})
+    db[str(sid)] = {"id": sid, "user_id": user_id, "channel_id": channel_id,
+                    "channel_title": channel_title, "created": now.isoformat(), "items": items, "meta": meta or {},
+                    "report_sent": False}
+    _save(db)
+    return sid
+
+
+def get(sid: int) -> dict | None:
+    return _load().get(str(sid))
+
+
+def item(sid: int, idx: int) -> dict | None:
+    sess = get(sid)
+    return sess["items"][idx] if sess and 0 <= idx < len(sess["items"]) else None
+
+
+def set_status(sid: int, idx: int, status: str) -> None:
+    db = _load()
+    db[str(sid)]["items"][idx]["status"] = status
+    _save(db)
+
+
+def pending_count(sid: int) -> int:
+    sess = get(sid)
+    return sum(i["status"] == "pending" for i in sess["items"]) if sess else 0
+
+
+def counts(sid: int) -> dict:
+    sess = get(sid) or {"items": []}
+    out = {"sent": 0, "missed": 0, "failed": 0, "cancelled": 0, "pending": 0}
+    for i in sess["items"]:
+        out[i["status"]] += 1
+    return out
+
+
+def active_sessions(user_id: int | None = None) -> list[dict]:
+    return [v for k, v in _load().items() if k != "_next" and (user_id is None or v["user_id"] == user_id)
+            and v.get("report_sent", True) is False]
+
+
+def pending_items() -> list[tuple[int, int]]:
+    return [(v["id"], idx) for v in active_sessions() for idx, i in enumerate(v["items"]) if i["status"] == "pending"]
+
+
+def unresolved_items() -> list[tuple[int, int]]:
+    """Posted signals whose result has not been recorded yet (used to resume after a restart)."""
+    return [(v["id"], idx) for v in active_sessions() for idx, i in enumerate(v["items"])
+            if i["status"] == "sent" and not i.get("result")]
+
+
+def set_result(sid: int, idx: int, code: str) -> None:
+    db = _load()
+    db[str(sid)]["items"][idx]["result"] = code
+    _save(db)
+
+
+def set_report_sent(sid: int) -> None:
+    db = _load()
+    db[str(sid)]["report_sent"] = True
+    _save(db)
+
+
+def session_complete(sid: int) -> bool:
+    sess = get(sid)
+    if not sess:
+        return False
+    return all(i["status"] in ("missed", "failed", "cancelled") or (i["status"] == "sent" and i.get("result"))
+               for i in sess["items"])
+
+
+def result_delay(it: dict, now: datetime) -> float:
+    """Seconds until the entry candle has closed and the feed has had time to publish it."""
+    due = datetime.fromisoformat(it["entry"]) + timedelta(seconds=60 + signals.SETTLE_SECONDS + 2)
+    return max(0.0, (due - now).total_seconds())
+
+
+def cancel(sid: int) -> list[int]:
+    """Cancel every pending signal; returns the indexes that were cancelled."""
+    db = _load()
+    idxs = []
+    for idx, i in enumerate(db.get(str(sid), {}).get("items", [])):
+        if i["status"] == "pending":
+            i["status"] = "cancelled"
+            idxs.append(idx)
+    _save(db)
+    return idxs
+
+
+def classify_entry(entry_iso: str, now: datetime) -> str:
+    """'ok' = can still be posted in time; 'missed' = entry is (almost) here or gone."""
+    return "ok" if datetime.fromisoformat(entry_iso) - now >= timedelta(seconds=LATE_GRACE) else "missed"
+
+
+def delay_for(it: dict, now: datetime) -> float:
+    return max(0.0, (datetime.fromisoformat(it["post_at"]) - now).total_seconds())
+
+
+def parse_header_meta(text: str) -> dict:
+    """Pull the window, confidence and held-out lines out of a pasted Future Signals message."""
+    meta = {}
+    m = re.search(r"[⏱⏰]\ufe0f?\s*(\d{1,2}:\d{2})\s*[-–—]\s*(\d{1,2}:\d{2})", text)
+    if m:
+        meta["window"] = f"{m.group(1)} - {m.group(2)}"
+    m = re.search(r"CONFIDENCE:\s*(\d{2,3})\s*%", text, re.I)
+    if m:
+        meta["conf"] = int(m.group(1))
+    stats = [ln.strip() for ln in text.splitlines()
+             if "held-out" in ln.lower() or ln.strip().startswith("📊")]
+    if stats:
+        meta["stats"] = stats[:3]
+    return meta
+
+
+def tally(sess: dict) -> dict:
+    res = [i.get("result") for i in sess["items"] if i["status"] == "sent" and i.get("result")]
+    wins = res.count("WIN") + res.count("WIN1")
+    losses = res.count("LOSS") + res.count("LOSS_TIE")
+    return {"done": len(res), "total": sum(i["status"] == "sent" for i in sess["items"]),
+            "wins": wins, "losses": losses, "direct": res.count("WIN"), "mtg": res.count("WIN1"),
+            "ties": res.count("TIE"), "nodata": res.count("NO DATA"),
+            "skipped": sum(i["status"] in ("missed", "failed", "cancelled") for i in sess["items"])}
+
+
+def _rate(num: int, den: int) -> str:
+    return f"{num / den * 100:.1f}%" if den else "n/a"
+
+
+RESULT_LABEL = {"WIN": "✅ DIRECT WIN", "WIN1": "✅ MTG WIN · STEP 1", "LOSS": "❌ LOSS · BOTH STEPS",
+                "LOSS_TIE": "🟡 MTG TIE · REFUND ON STEP 1", "TIE": "🟡 TIE · REFUNDED",
+                "NO DATA": "❓ RESULT UNAVAILABLE"}
+
+
+def _broker_name(it: dict) -> str:
+    return "POCKET OPTION" if it.get("broker") == "pocket_option" else "QUOTEX"
+
+
+def _side_details(side: str) -> tuple[str, str, str]:
+    if side.upper() == "PUT":
+        return "🔴", "⬇️ SELL", "PUT"
+    return "🟢", "⬆️ BUY", "CALL"
+
+
+def _price(value) -> str:
+    try:
+        return f"{float(value):.6f}".rstrip("0").rstrip(".")
+    except (TypeError, ValueError):
+        return "—"
+
+
+def format_result(it: dict, sess: dict) -> str:
+    t = tally(sess)
+    entry = signals.feed_to_display(datetime.fromisoformat(it["entry"]))
+    icon, action, side = _side_details(it["side"])
+    result = it.get("result", "NO DATA")
+    is_mtg = result in ("WIN1", "LOSS", "LOSS_TIE")
+    close_entry = entry + timedelta(minutes=2 if is_mtg else 1)
+    title = "🏆 FALCON EYE RESULT"
+    sub = "💰 MTG WIN · STEP 1" if result == "WIN1" else (
+        "🟡 MTG TIE · STEP 1 REFUNDED" if result == "LOSS_TIE" else RESULT_LABEL.get(result, "❓ RESULT UNAVAILABLE"))
+    lines = [title, f"╔════════════════════════════╗", f"║  {icon}  {side}  {action}  ║",
+             f"╚════════════════════════════╝", sub, signals.LINE,
+             f"ASSET    {it['name'].upper()}", f"SIDE     {side} / {action}",
+             f"TIME     {entry.strftime('%I:%M %p')} → {close_entry.strftime('%I:%M %p')}",
+             f"ZONE     {signals.tz_label()}"]
+    if it.get("price_open") is not None or it.get("price_close") is not None:
+        lines.append(f"PRICE    {_price(it.get('price_open'))} → {_price(it.get('price_close'))}")
+    lines += [f"BROKER   {_broker_name(it)}", f"PAYOUT   {float(it.get('payout') or 0):.0f}%",
+              signals.LINE, f"📊 SESSION  {t['done']} settled · {t['wins']} wins · {t['losses']} losses",
+              f"🕊 {signals.BOT_NAME}"]
+    return "\n".join(lines)
+
+
+def format_report(sess: dict) -> str:
+    t = tally(sess)
+    ents = sorted(datetime.fromisoformat(i["entry"]) for i in sess["items"])
+    window = (sess.get("meta") or {}).get("window") or (
+        f"{signals.feed_to_display(ents[0]).strftime('%H:%M')} - "
+        f"{signals.feed_to_display(ents[-1] + timedelta(minutes=1)).strftime('%H:%M')}")
+    settled = t["wins"] + t["losses"]
+    head = f"Total: {t['total']} | Wins: {t['wins']} | Losses: {t['losses']}"
+    if t["ties"]:
+        head += f" | Ties: {t['ties']}"
+    if t["nodata"]:
+        head += f" | No result: {t['nodata']}"
+    lines = [f"▬▬ {signals.BOT_NAME.upper()} SESSION REPORT ▬▬", signals.LINE,
+             f"📅 - {signals.feed_to_display(ents[0]).strftime('%Y-%m-%d')}",
+             f"⏱ {window} {signals.tz_label()}", signals.LINE, head]
+    if t["mtg"]:
+        lines.append(f"🎯 Win rate: {_rate(t['wins'], settled)} incl. MTG 1 · {_rate(t['direct'], settled)} direct")
+        lines.append(f"✅ Direct wins {t['direct']} · ✅¹ MTG 1 wins {t['mtg']}")
+    else:
+        lines.append(f"🎯 Win rate: {_rate(t['wins'], settled)}")
+    if t["skipped"]:
+        lines.append(f"⏭ Skipped (not posted): {t['skipped']}")
+    lines.append(signals.LINE)
+    icons = signals.ICONS
+    for i in sess["items"]:
+        if i["status"] != "sent":
+            continue
+        tm = signals.feed_to_display(datetime.fromisoformat(i["entry"])).strftime("%H:%M")
+        lines.append(f"❐ M1 {i['name'].upper()} - {tm} - {i['side']}  {icons.get(i.get('result') or 'NO DATA', '❓')}")
+    lines += [signals.LINE, f"🕊 {signals.BOT_NAME}"]
+    return "\n".join(lines)
+
+
+def format_message(it: dict, sess: dict | None = None) -> str:
+    """Readable live trade card with aligned labels and the selected broker."""
+    meta = (sess or {}).get("meta") or {}
+    entry = signals.feed_to_display(datetime.fromisoformat(it["entry"]))
+    icon, action, side = _side_details(it["side"])
+    lines = ["👑 FALCON EYE SIGNAL", f"╔════════════════════════════╗",
+             f"║  {icon}  {side}  {action}  ║", f"╚════════════════════════════╝",
+             "📥 ENTER ON NEXT CANDLE · 1-STEP MTG", signals.LINE,
+             f"ASSET    {it['name'].upper()}", f"PAYOUT   {float(it.get('payout') or 0):.0f}%",
+             f"ENTRY    {entry.strftime('%I:%M %p')} ({signals.tz_label()})",
+             "EXPIRY   1 MIN · 60 SEC COUNTDOWN",
+             f"BROKER   {_broker_name(it)}"]
+    if meta.get("conf"):
+        lines.append(f"CONFIDENCE  {meta['conf']}%+")
+    if signals.SHOW_STATS:
+        lines += [signals.LINE, *meta.get("stats", [])]
+    lines += [signals.LINE, "⚠️ PLACE TRADE AT THE ENTRY TIME", f"🕊 {signals.BOT_NAME}"]
+    return "\n".join(lines)

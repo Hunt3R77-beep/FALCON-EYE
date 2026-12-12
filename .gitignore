@@ -1,0 +1,9 @@
+.env
+__pycache__/
+users_db.json
+signals_db.json
+learning_db.json
+pnl_db.json
+live_db.json
+bt_data/
+bt_data_pocket_option/

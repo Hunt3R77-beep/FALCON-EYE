@@ -1,0 +1,2152 @@
+"""
+Telegram signal/alert bot using the MUGHAL QX candle feed (M1, incl. OTC pairs).
+Informational alerts only. Not financial advice. Test on a demo account.
+"""
+
+import asyncio
+import html
+import json
+import logging
+import os
+import re
+import time
+import uuid
+from datetime import datetime, timedelta
+
+import aiohttp
+import pandas as pd
+from dotenv import load_dotenv
+from telegram import InputFile, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
+                          ApplicationHandlerStop, ContextTypes, MessageHandler,
+                          TypeHandler, filters)
+
+load_dotenv()
+import feed  # noqa: E402  (after load_dotenv so env settings apply)
+import accounts  # noqa: E402
+import backtest  # noqa: E402
+import chart  # noqa: E402
+import live  # noqa: E402
+import pnl  # noqa: E402
+import signals  # noqa: E402
+import storage  # noqa: E402
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+MIN_PAYOUT = float(os.getenv("MIN_PAYOUT", "75"))
+ASK_TIME_WINDOW = os.getenv("ASK_TIME_WINDOW", "true").lower() == "true"
+BOT_NAME = os.getenv("BOT_NAME", "Signal Bot")
+PROGRESS_EDIT_SECONDS = float(os.getenv("PROGRESS_EDIT_SECONDS", "1.2"))  # Telegram throttles edits
+MARKETS_TTL = 300  # refresh pair list every 5 min
+PO_HISTORY_STATUS_TTL = 30
+
+logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
+log = logging.getLogger("signal-bot")
+
+watchlist: dict[str, set[int]] = {}   # symbol -> chat ids
+watch_all: set[int] = set()           # chats scanning every open pair >= MIN_PAYOUT
+last_alert: dict[tuple[str, str], object] = {}
+_markets_cache = {
+    "quotex": {"t": 0.0, "data": {}},
+    "pocket_option": {"t": 0.0, "data": {}},
+}
+_po_history_status = {"checked": 0.0, "result": None}
+_store_summary_cache: dict[str, tuple[float, dict]] = {}
+
+
+async def markets(session, broker: str = "quotex") -> dict:
+    cache = _markets_cache[broker]
+    if time.time() - cache["t"] > MARKETS_TTL or not cache["data"]:
+        cache["data"] = await feed.get_open_markets(session, broker)
+        cache["t"] = time.time()
+    return cache["data"]
+
+
+async def pocket_option_history_progress(session, force: bool = False) -> dict:
+    """Count Pocket Option market pairs with the five-day history required for release."""
+    now = time.monotonic()
+    cached = _po_history_status.get("result")
+    if not force and cached is not None and now - _po_history_status["checked"] < PO_HISTORY_STATUS_TTL:
+        return cached
+    try:
+        all_markets = await feed.get_all_markets(session, "pocket_option")
+    except Exception as exc:
+        result = {"available": False, "ready": 0, "total": 0,
+                  "required": signals.MIN_HISTORY_DAYS, "missing": [], "error": str(exc)}
+        _po_history_status.update(checked=now, result=result)
+        return result
+
+    symbols = sorted(all_markets)
+    required = max(5, signals.MIN_HISTORY_DAYS)
+
+    def inspect_stores():
+        ready, missing = 0, []
+        for pair in symbols:
+            try:
+                frame = backtest.load_store(pair, backtest.PO_DATA_DIR)
+                days = signals.history_days(frame)
+            except Exception:
+                days = 0
+            if days >= required:
+                ready += 1
+            else:
+                missing.append((pair, days))
+        return ready, missing
+
+    ready, missing = await asyncio.to_thread(inspect_stores)
+    result = {"available": True, "ready": ready, "total": len(symbols),
+              "required": required, "missing": missing}
+    _po_history_status.update(checked=time.monotonic(), result=result)
+    return result
+
+
+async def candle_store_summary(data_dir: str, force: bool = False) -> dict:
+    """Return cached totals for pair CSVs in a broker's local candle store."""
+    now = time.monotonic()
+    cached = _store_summary_cache.get(data_dir)
+    if not force and cached and now - cached[0] < 60:
+        return cached[1]
+    summary = await asyncio.to_thread(backtest.store_summary, data_dir)
+    _store_summary_cache[data_dir] = (time.monotonic(), summary)
+    return summary
+
+
+def pocket_option_coming_soon(progress: dict) -> str:
+    if not progress.get("available"):
+        return "COMING SOON · Pocket Option history status is temporarily unavailable. Please try again shortly."
+    return (f"COMING SOON · Pocket Option is locked until every pair has {progress['required']} trading days of history. "
+            f"Ready: {progress['ready']}/{progress['total']} pairs.")
+
+
+def resolve_symbol(user_text: str, open_markets: dict) -> str | None:
+    for sym in open_markets:
+        if sym.lower() == user_text.lower():
+            return sym
+    return None
+
+
+# ---------- Scanner job (runs ~3s after each minute closes) ----------
+async def scan(context: ContextTypes.DEFAULT_TYPE) -> None:
+    session = context.application.bot_data["session"]
+    if accounts.maintenance_mode():
+        return
+    try:
+        ok, reason = await feed.feed_healthy(session)
+        if not ok:
+            log.warning("Feed paused: %s", reason)
+            return
+        open_m = await markets(session)
+    except Exception:
+        log.exception("Feed/market check failed")
+        return
+
+    targets: dict[str, set[int]] = {}
+    for sym, chats in watchlist.items():
+        if sym in open_m and chats:
+            targets.setdefault(sym, set()).update(chats)
+    if watch_all:
+        for sym, m in open_m.items():
+            if float(m.get("payout_percent", 0)) >= MIN_PAYOUT:
+                targets.setdefault(sym, set()).update(watch_all)
+    if not targets:
+        return
+
+    symbols = list(targets)
+    results = await asyncio.gather(
+        *[feed.get_close_series(session, s) for s in symbols], return_exceptions=True
+    )
+    for sym, res in zip(symbols, results):
+        if isinstance(res, Exception) or res is None:
+            if isinstance(res, Exception):
+                log.warning("%s: %s", sym, res)
+            continue
+        payout = open_m[sym].get("payout_percent", "?")
+        for sig_type, text, candle_time in feed.analyze(res):
+            key = (sym, sig_type)
+            if last_alert.get(key) == candle_time:
+                continue
+            last_alert[key] = candle_time
+            msg = f"🔔 {sym}  (payout {payout}%)\n{text}\nCandle: {candle_time}"
+            for chat_id in targets[sym]:
+                try:
+                    await context.bot.send_message(chat_id, msg)
+                except Exception:
+                    log.exception("send failed to %s", chat_id)
+
+
+# ---------- Commands ----------
+def btn(text: str, data: str, style: str | None = None) -> InlineKeyboardButton:
+    """style: 'primary' | 'success' | 'danger' (best-effort colour; older clients ignore it)."""
+    return InlineKeyboardButton(text, callback_data=data, api_kwargs={"style": style} if style else None)
+
+
+def parse_grant_request(text: str) -> tuple[list[int], int | None] | None:
+    """Parse comma/space/newline separated user IDs followed by days or 'lifetime'."""
+    parts = [part for part in re.split(r"[,;\s]+", text.strip()) if part]
+    if len(parts) < 2 or parts[-1].lower() != "lifetime" and not parts[-1].isdigit():
+        return None
+    if any(not part.lstrip("-").isdigit() for part in parts[:-1]):
+        return None
+    duration = None if parts[-1].lower() == "lifetime" else int(parts[-1])
+    if duration is not None and not 1 <= duration <= 3650:
+        return None
+    return list(dict.fromkeys(int(part) for part in parts[:-1])), duration
+
+
+def menu_for(uid: int) -> InlineKeyboardMarkup:
+    rows = [
+        [btn("🟢 Future Signals", "future", "success"), btn("🟣 Signal Checker", "checker", "primary")],
+        [btn("📡 Future Live Signal", "live", "success")],
+        [btn("🏆 Top Falcons", "topfalcons", "primary")],
+        [btn("📊 Performance", "performance", "primary"), btn("💰 PNL", "pnl", "success")],
+        [btn("📣 Connected Channel", "chan", "primary")],
+        [btn("⭐ VIP Channel", "vipchannel", "success")],
+    ]
+    if uid in accounts.ADMIN_IDS:
+        rows.append([btn("🛠 Admin Panel", "adm", "danger")])
+    return InlineKeyboardMarkup(rows)
+RESULT_MARKUP = InlineKeyboardMarkup([
+    [btn("Check Results", "checker", "primary")],
+    [btn("New List", "future", "success"), btn("Back to Home", "home", "danger")],
+])
+RESULT_MARKUP_EMPTY = InlineKeyboardMarkup([[btn("New List", "future", "success"),
+                                            btn("Back to Home", "home", "danger")]])
+
+
+def result_markup(chat_id: int, has_sigs: bool) -> InlineKeyboardMarkup:
+    if not has_sigs:
+        return RESULT_MARKUP_EMPTY
+    rows = [[btn("Check Results", "checker", "primary")]]
+    if accounts.get(chat_id).get("channel_id"):          # private chat: chat id == user id
+        rows.append([btn("📣 Post to Channel", "postch", "success")])
+    rows.append([btn("New List", "future", "success"), btn("Back to Home", "home", "danger")])
+    return InlineKeyboardMarkup(rows)
+
+
+def summary_markup(chat_id: int) -> InlineKeyboardMarkup:
+    n = len(signals.list_saved(chat_id))
+    return InlineKeyboardMarkup([
+        [btn("Refresh Results", "refresh", "primary")],
+        [btn(f"All Saved Lists ({n})", "saved", "primary")],
+        [btn("💰 PNL Info", "pnl:list", "success")],
+        [btn("New List", "future", "success"), btn("Back to Home", "home", "danger")],
+    ])
+
+
+awaiting_paste: set[int] = set()
+checker_choice: dict[int, str] = {}
+independent_paste: set[int] = set()
+history_update_lock = asyncio.Lock()
+
+LINE = "━━━━━━━━━━━━━━━━━━━━"
+GEN_HEADER = (
+    "▬▬ FUTURE SIGNALS GENERATOR ▬▬\n"
+    f"{LINE}\n"
+    "🎯 PAYOUT FILTER: choose 70%, 75%, 80%, or 90%\n"
+    "🔍 ANALYSIS MODE: DEEP MULTI-DAY CANDLE SCAN\n"
+    f"{LINE}\n"
+)
+MARKET_NAME = {"otc": "OTC", "real": "Real", "both": "OTC + Real"}
+
+STEP1_MARKUP = InlineKeyboardMarkup([
+    [btn("🔵 Quotex", "br:quotex", "primary"), btn("🟣 Pocket Option", "br:pocket_option", "success")],
+    [btn("Back to Home", "home", "danger")],
+])
+STEP_PAYOUT_MARKUP = InlineKeyboardMarkup([
+    [btn("70%", "pay:70", "primary"), btn("75%", "pay:75", "primary")],
+    [btn("80%", "pay:80", "success"), btn("90%", "pay:90", "success")],
+    [btn("Back to Broker", "brokerback", "danger")],
+])
+STEP_MARKET_MARKUP = InlineKeyboardMarkup([
+    [btn("OTC Markets", "fm:otc", "primary"), btn("Real Markets", "fm:real", "success")],
+    [btn("Both (OTC + Real)", "fm:both", "primary")],
+    [btn("Back", "payoutback", "danger")],
+])
+
+
+STEP2_MARKUP = InlineKeyboardMarkup([
+    [btn("Auto (All Pairs)", "fa", "success")],
+    [btn("Manual Select Pairs", "fman", "primary")],
+    [btn("Back", "future", "danger")],
+])
+PAGE = 12
+flow: dict[int, dict] = {}   # per-chat wizard state (in memory)
+
+
+def step2_text(st: dict) -> str:
+    payout_line = f"🎯 PAYOUT FILTER: >= {st.get('minp', MIN_PAYOUT):.0f}% · ALL PAIRS"
+    return (
+        "▬▬ PAIR SELECTION MODE ▬▬\n"
+        f"{LINE}\n"
+        f"🌐 MARKET:  {MARKET_NAME[st['market']].upper().replace('OTC + REAL', 'BOTH (OTC + REAL)')}\n"
+        f"{payout_line}\n"
+        f"📊 ELIGIBLE PAIRS: {len(st['elig'])} OPEN PAIRS\n"
+        f"{LINE}\n"
+        "👉 Step 2: Choose Auto (All) or Manual Pairs:"
+    )
+
+
+def manual_text(st: dict) -> str:
+    return (
+        "▬▬ MANUAL PAIR SELECTION ▬▬\n"
+        f"{LINE}\n"
+        f"🌐 MARKET:  {MARKET_NAME[st['market']].upper()}\n"
+        f"🎯 PAYOUT FILTER: >= {st.get('minp', MIN_PAYOUT):.0f}%\n"
+        f"✅ SELECTED: {len(st['sel'])} / {len(st['elig'])}\n"
+        f"{LINE}\n"
+        "👉 Tap pairs to toggle, then press Done:"
+    )
+
+
+def manual_markup(st: dict) -> InlineKeyboardMarkup:
+    elig, page = st["elig"], st["page"]
+    pages = max(1, (len(elig) + PAGE - 1) // PAGE)
+    rows, row = [], []
+    for i in range(page * PAGE, min(len(elig), (page + 1) * PAGE)):
+        sym = elig[i]
+        mark = "✅" if sym in st["sel"] else "⬜"
+        row.append(btn(f"{mark} {sym} {st['pay'][sym]:.0f}%", f"mp:{i}"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    nav = []
+    if page > 0:
+        nav.append(btn("⬅️ Prev", f"pg:{page - 1}"))
+    nav.append(btn(f"{page + 1}/{pages}", "noop"))
+    if page < pages - 1:
+        nav.append(btn("Next ➡️", f"pg:{page + 1}"))
+    rows.append(nav)
+    rows.append([btn("Select All", "msa"), btn("Clear", "mcl")])
+    rows.append([btn(f"✔️ Done ({len(st['sel'])})", "mdone", "success")])
+    rows.append([btn("Back", f"fp:{st['market']}:{int(st.get('minp', MIN_PAYOUT))}", "danger")])
+    return InlineKeyboardMarkup(rows)
+
+
+def mlabel(market: str) -> str:
+    return "BOTH (OTC + REAL)" if market == "both" else MARKET_NAME[market].upper()
+
+
+def pairs_label(st: dict) -> str:
+    n = len(st["elig"]) if st["mode"] == "auto" else len(st["sel"])
+    return f"{st['mode'].upper()} ({n} PAIRS)"
+
+
+def step4_text(st: dict) -> str:
+    return (
+        "▬▬ SELECT TIME WINDOW ▬▬\n"
+        f"{LINE}\n"
+        f"🌐 MARKET:  {mlabel(st['market'])}\n"
+        f"🎯 PAIRS:  {pairs_label(st)}\n"
+        f"📊 AUTO FILTER SCAN:  {', '.join(f'{x:.0%}' for x in signals.PATTERN_FILTER_RATES)}\n"
+        f"🕒 {signals.tz_label()} NOW:  {signals.now_display_str()}\n"
+        f"{LINE}\n"
+        "👉 Step 4: Select a future window or enter a custom start and end time:"
+    )
+
+
+def step4_markup(st: dict) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [btn("20 Minutes", "fh:20", "success"), btn("30 Minutes", "fh:30", "success")],
+        [btn("1 Hour", "fh:60", "primary"), btn("1 Hour 30 Minutes", "fh:90", "primary")],
+        [btn("2 Hours", "fh:120", "primary")],
+        [btn("Manual Time (Start - End)", "fmt", "primary")],
+        [btn("Back", "fsp", "danger")],
+    ])
+
+
+def manual_time_text(st: dict) -> str:
+    return (
+        "▬▬ MANUAL TIME WINDOW ▬▬\n"
+        f"{LINE}\n"
+        f"🕒 {signals.tz_label()} NOW:  {signals.now_display_str()}\n"
+        f"{LINE}\n"
+        "👉 Send the window as START-END, for example:\n"
+        f"22:30-23:10\n(max {signals.MAX_WINDOW_MIN} minutes; end time is exclusive; times in {signals.tz_label()})"
+    )
+
+
+HELP_TEXT = (
+    "Quotex signal bot (M1 candles)\n\n"
+    "🟢 Future Signals: build a list of upcoming entries\n"
+    "🟣 Signal Checker: grade your last list, or paste any list to check it\n\n"
+    "Other commands:\n"
+    "/future [hours] · /checker\n"
+    "/markets · /watch PAIR · /unwatch PAIR · /watchall · /unwatchall · /list\n"
+    "/check PAIR – current RSI/trend · /raw PAIR – raw API output\n"
+    "/connect @channel · /disconnect · /help\n\n"
+    "Informational only, not financial advice."
+)
+
+
+live_wait: set[int] = set()              # chats currently expected to paste a live signal list
+live_preview: dict[int, list] = {}        # chat -> parsed signals awaiting "Start Live"
+admin_wait: dict[int, str] = {}           # chat -> "grant" | "revoke" while the admin types an ID
+
+BACK_HOME = InlineKeyboardMarkup([[btn("Back", "home", "primary")]])
+def admin_markup() -> InlineKeyboardMarkup:
+    maintenance = accounts.maintenance_mode()
+    maintenance_button = btn("▶️ Resume User Access" if maintenance else "🛑 Start Maintenance",
+                             "adm:maintenance_off" if maintenance else "adm:maintenance_on",
+                             "success" if maintenance else "danger")
+    return InlineKeyboardMarkup([
+        [btn("👥 Subscribers", "adm:subs", "primary"), btn("🆕 Recent Users", "adm:users", "primary")],
+        [btn("➕ Grant Access", "adm:grant", "success"), btn("➖ Revoke Access", "adm:revoke", "danger")],
+        [maintenance_button],
+        [btn("📡 Feed / Socket Status", "adm:feed", "primary")],
+        [btn("🩺 Diagnose Real Market", "adm:diag", "primary")],
+        [btn("🔒 Toggle VIP-only", "adm:vip", "primary"), btn("📈 Backtest", "adm:bt", "primary")],
+        [btn("Back to Home", "home", "danger")],
+    ])
+ADMIN_BACK = InlineKeyboardMarkup([[btn("Back", "adm", "primary")]])
+FEED_HEALTH_MARKUP = InlineKeyboardMarkup([
+    [btn("📥 Build Quotex Candle Store", "adm:qfetch", "primary")],
+    [btn("📥 Build Pocket Option Candle Store", "adm:pofetch", "primary")],
+    [btn("🔄 Refresh Feed Data", "adm:feedrefresh", "success")],
+    [btn("Back", "adm", "primary")],
+])
+
+
+async def run_backtest(msg, session, market: str = "otc", n: int = 10) -> None:
+    """Admin tool: pulls history for the top-payout pairs, merges it into the local store (so history keeps
+    growing beyond the feed's ~8 days), then runs every strategy out-of-sample. Edits `msg` in place."""
+    last = [float("-inf")]
+
+    async def note(text: str, markup=None, force: bool = False) -> None:
+        if force or time.monotonic() - last[0] >= PROGRESS_EDIT_SECONDS:
+            last[0] = time.monotonic()
+            try:
+                await msg.edit_text(text, reply_markup=markup)
+            except Exception:
+                pass
+
+    await note(f"📈 Backtest: preparing {MARKET_NAME[market]} pairs…", force=True)
+    syms = [m["symbol"] for m in signals.eligible_pairs(await markets(session), market)[:n]]
+    if not syms:
+        await note(f"No open {MARKET_NAME[market]} pairs with payout >= {MIN_PAYOUT:.0f}% right now.", ADMIN_BACK, True)
+        return
+
+    async def pull(sym):
+        try:
+            df = await signals.load_history(session, sym, 8)
+            if df is not None:
+                backtest.save_store(sym, df)
+        except Exception as e:
+            log.warning("backtest history %s failed: %s", sym, e)
+        return sym
+
+    done = 0
+    for fut in asyncio.as_completed([asyncio.create_task(pull(x)) for x in syms]):
+        await fut
+        done += 1
+        await note(f"📈 Backtest: loading history… {done}/{len(syms)} pairs")
+    dfs = {x: d for x in syms if (d := backtest.load_store(x)) is not None and len(d) > 500}
+    if not dfs:
+        await note("Couldn't load enough history for a backtest.", ADMIN_BACK, True)
+        return
+    await note("📈 Backtest: running strategies…", force=True)
+    text = await asyncio.to_thread(backtest.quick_suite, dfs, backtest.Opts(min_payout=MIN_PAYOUT))
+    stored = max((d.index.max() - d.index.min()).days + 1 for d in dfs.values())
+    text += (f"\n\nStored history: ~{stored} days (it grows each time this runs).\n"
+             "Full options (sweeps, MTG, CSV export): python backtest.py run --help")
+    await note(text[:4000], ADMIN_BACK, True)
+
+
+async def run_diag(msg, session, market: str = "real", broker: str = "quotex") -> None:
+    try:
+        await msg.edit_text("🩺 Diagnosing… (loading a few pairs' history)")
+    except Exception:
+        pass
+    try:
+        text = await signals.diagnose(session, market, broker=broker)
+    except Exception as e:
+        text = f"Diagnosis failed: {e}"
+    await msg.edit_text(text, reply_markup=ADMIN_BACK)
+
+
+async def run_feed_status(msg, session, refresh: bool = False) -> None:
+    """Admin-only live probe of API reachability, market endpoint, socket, and candle freshness."""
+    try:
+        await msg.edit_text("📡 Checking feed APIs and socket health…")
+    except Exception:
+        pass
+
+    async def probe(broker: str) -> list[str]:
+        label = "POCKET OPTION" if broker == "pocket_option" else "QUOTEX"
+        data_dir = backtest.PO_DATA_DIR if broker == "pocket_option" else backtest.DATA_DIR
+        lines = [f"\n{label}"]
+        status_payload = {}
+        try:
+            status = await feed.api_get(session, "/status", broker=broker)
+            status_payload = status if isinstance(status, dict) else {}
+            lines.append("✅ Status API: responding")
+            worker = status.get("worker") or {}
+            socket = str(worker.get("socket") or "UNKNOWN")
+            lines.append(f"🔌 Socket: {'✅' if socket.upper() == 'HEALTHY' else '❌'} {socket}")
+            last = worker.get("last_candle_at")
+            server = status.get("server_time")
+            candle_fresh = None
+            if last and server:
+                try:
+                    age = (pd.to_datetime(server, utc=True) - pd.to_datetime(last, utc=True)).total_seconds()
+                    candle_fresh = 0 <= age <= feed.STALE_SECONDS
+                    age_minutes = max(0, age) / 60
+                    age_label = (f"clock mismatch ({age:.0f}s)" if age < 0 else
+                                 f"{age:.0f}s old" if age < 120 else f"{age_minutes:.1f} min old")
+                    lines.append(f"🕯 Last candle age: {'✅' if candle_fresh else '⚠️'} {age_label}")
+                except Exception:
+                    lines.append("🕯 Last candle age: unavailable")
+            else:
+                lines.append("🕯 Last candle age: unavailable")
+            healthy = socket.upper() == "HEALTHY" and candle_fresh is not False
+            lines.append(f"📊 Feed health: {'✅ HEALTHY' if healthy else '❌ UNHEALTHY'}")
+        except Exception as e:
+            lines += ["❌ Status API: failed", f"   {str(e)[:180]}", "📊 Feed health: ❌ UNHEALTHY"]
+        try:
+            markets_result = await feed.api_get(session, "/markets", broker=broker)
+            count = len(markets_result.get("data", [])) if isinstance(markets_result, dict) else 0
+            lines.append(f"🌐 Markets API: ✅ responding · {count} pairs")
+        except Exception as e:
+            lines.append(f"🌐 Markets API: ❌ failed · {str(e)[:120]}")
+        try:
+            stored = await candle_store_summary(data_dir, force=refresh)
+            lines.append(f"💾 Bot candles stored: {stored['candles']:,} · {stored['pairs']:,} pairs")
+            api_latest = status_payload.get("last_candle") or (status_payload.get("worker") or {}).get("last_candle_at")
+            if api_latest:
+                lines.append(f"🌐 API newest candle: {api_latest}")
+            api_candles = status_payload.get("candles_kept")
+            if api_candles is None:
+                lines.append("🌐 API candles kept: unavailable")
+            else:
+                try:
+                    api_candles = int(api_candles)
+                    lines.append(f"🌐 API candles kept: {api_candles:,}")
+                except (TypeError, ValueError):
+                    lines.append(f"🌐 API candles kept: {api_candles}")
+            if stored.get("latest"):
+                lines.append(f"🗂 Bot newest stored candle: {stored['latest']} feed time")
+        except Exception as e:
+            lines.append(f"💾 Stored candle data: unavailable · {str(e)[:100]}")
+        return lines
+
+    results = await asyncio.gather(probe("quotex"), probe("pocket_option"))
+    po_history = await pocket_option_history_progress(session, force=True)
+    if po_history.get("available"):
+        missing = po_history["missing"]
+        detail = ", ".join(f"{pair} ({days}/{po_history['required']}d)" for pair, days in missing[:8])
+        history_lines = [
+            "", "📚 POCKET OPTION HISTORY GATE",
+            f"Ready: {po_history['ready']}/{po_history['total']} pairs · Required: {po_history['required']} trading days each",
+            "✅ Broker access unlocked" if not missing and po_history["total"] else "🔒 Broker locked · history is still building",
+        ]
+        if detail:
+            history_lines.append(f"Needs more history: {detail}" + (f" · +{len(missing) - 8} more" if len(missing) > 8 else ""))
+        if not po_history["total"]:
+            history_lines.append("No Pocket Option pairs returned; access remains locked.")
+    else:
+        history_lines = ["", "📚 POCKET OPTION HISTORY GATE", "🔒 Locked · history status unavailable"]
+    text = "\n".join(["🩺 FEED HEALTH CHECK", LINE, *results[0], *results[1],
+                       "ℹ️ Totals cover different scopes; compare a pair's timestamps to verify candle sync.",
+                       *history_lines, "", "Checked just now."])
+    await msg.edit_text(text, reply_markup=FEED_HEALTH_MARKUP)
+
+
+async def build_candle_store(msg, session, broker: str) -> None:
+    """Download and persist available broker history for every feed pair."""
+    label = "Pocket Option" if broker == "pocket_option" else "Quotex"
+    data_dir = backtest.PO_DATA_DIR if broker == "pocket_option" else backtest.DATA_DIR
+    try:
+        await msg.edit_text(f"📥 Building {label} candle store…")
+    except Exception:
+        pass
+    try:
+        markets_now = await feed.get_all_markets(session, broker)
+    except Exception as exc:
+        await msg.edit_text(f"Couldn't load {label} pairs: {exc}", reply_markup=FEED_HEALTH_MARKUP)
+        return
+    pairs = sorted(markets_now)
+    semaphore = asyncio.Semaphore(feed.MAX_PARALLEL)
+    done = candles_added = errors = 0
+    lock = asyncio.Lock()
+
+    async def update_pair(pair: str) -> None:
+        nonlocal done, candles_added, errors
+        async with semaphore:
+            try:
+                df = await signals.load_history(session, pair, backtest.MAX_HISTORY_DAYS,
+                                                broker, full_refresh=True)
+                n = await asyncio.to_thread(backtest.save_store, pair, df, data_dir) if df is not None and not df.empty else 0
+                async with lock:
+                    candles_added += n
+            except Exception as exc:
+                log.warning("%s history fetch failed for %s: %s", label, pair, exc)
+                async with lock:
+                    errors += 1
+            finally:
+                async with lock:
+                    done += 1
+                    if done % 10 == 0 or done == len(pairs):
+                        try:
+                            await msg.edit_text(f"📥 Building {label} candle store…\n{done}/{len(pairs)} pairs processed · {candles_added:,} stored candle rows")
+                        except Exception:
+                            pass
+
+    await asyncio.gather(*(update_pair(pair) for pair in pairs))
+    _store_summary_cache.pop(data_dir, None)
+    stored = await candle_store_summary(data_dir, force=True)
+    await msg.edit_text(f"✅ {label} candle store updated\n{LINE}\n"
+                        f"Pairs: {stored['pairs']:,}/{len(pairs):,}\nCandles: {stored['candles']:,}\n"
+                        f"Fetch errors: {errors}\nNewest stored: {stored.get('latest') or 'unavailable'}",
+                        reply_markup=FEED_HEALTH_MARKUP)
+
+
+async def build_pocket_option_store(msg, session) -> None:
+    await build_candle_store(msg, session, "pocket_option")
+
+
+async def build_quotex_store(msg, session) -> None:
+    await build_candle_store(msg, session, "quotex")
+
+
+async def diag_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/diag [otc|real]   (admins only): why is a market giving no signals?"""
+    if not _admin_only(update):
+        return
+    market = next((a.lower() for a in context.args if a.lower() in ("otc", "real")), "real")
+    broker = "pocket_option" if any(a.lower() in ("po", "pocket", "pocket_option") for a in context.args) else "quotex"
+    status = await update.message.reply_text("🩺 Diagnosing…")
+    await run_diag(status, context.application.bot_data["session"], market, broker)
+
+
+async def backtest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/backtest [otc|real|both] [N pairs]   (admins only)"""
+    if not _admin_only(update):
+        return
+    market = next((a.lower() for a in context.args if a.lower() in ("otc", "real", "both")), "otc")
+    n = next((min(int(a), 40) for a in context.args if a.isdigit()), 10)
+    status = await update.message.reply_text("📈 Backtest starting…")
+    await run_backtest(status, context.application.bot_data["session"], market, n)
+
+
+pnl_wait: dict[int, str] = {}              # chat -> "bal" | "stake" while the user types a number
+
+PNL_MARKUP = InlineKeyboardMarkup([
+    [btn("📋 Current List PNL", "pnl:list", "primary"), btn("📚 Balance by List", "pnl:lists", "primary")],
+    [btn("🔄 Refresh", "pnl:refresh", "success"), btn("⚙️ Settings", "pnl:set", "primary")],
+    [btn("Back to Home", "home", "danger")],
+])
+PNL_LIST_MARKUP = InlineKeyboardMarkup([
+    [btn("🔄 Refresh", "pnl:list", "success")],
+    [btn("💰 Account", "pnl", "primary"), btn("📚 All Lists", "pnl:lists", "primary")],
+    [btn("Back to Home", "home", "danger")],
+])
+PNL_BACK = InlineKeyboardMarkup([[btn("Back", "pnl", "primary")]])
+PNL_SET_MARKUP = InlineKeyboardMarkup([
+    [btn("Set Start Balance", "pnl:bal", "primary"), btn("Set Stake", "pnl:stake", "primary")],
+    [btn("Reset Account", "pnl:reset", "danger")],
+    [btn("Back", "pnl", "primary")],
+])
+
+
+async def pnl_update(uid: int, list_id: int, meta: dict | None, sigs: list, session) -> list[str]:
+    """Record this list's results in the Falcon MM ledger (and re-check unresolved signals of older lists);
+    returns the lines to show in the checker summary."""
+    if not meta or meta.get("origin") != "bot_generated":
+        return []
+    try:
+        pnl.sync(uid, list_id, meta, sigs)
+        await pnl.refresh_all(uid, session)
+        return [pnl.summary_line(uid, list_id), *pnl.next_trade_lines(uid)]
+    except Exception:
+        log.exception("pnl sync failed")
+        return []
+
+
+async def pnl_view(q, chat_id: int, user, session, view: str) -> None:
+    """PNL home / current-list screen. Re-checks the active list first so the figures are current."""
+    note = ""
+    meta, sigs = signals.load_active(chat_id)
+    if sigs:
+        try:
+            await signals.check_signals(session, sigs)
+            signals.update_active(chat_id, sigs)
+        except Exception as e:
+            log.warning("pnl refresh failed: %s", e)
+            note = "\n\n⚠️ Couldn't refresh results (feed unavailable). Showing the last known figures."
+        if meta.get("origin") == "bot_generated":
+            try:
+                pnl.sync(user.id, meta["id"], meta, sigs)    # record generated lists only
+                await pnl.refresh_all(user.id, session)
+            except Exception:
+                log.exception("pnl sync failed")
+    if view == "list":
+        text = pnl.list_text(user.id, meta["id"]) if sigs else "No saved list yet. Generate one in Future Signals first."
+        await show(q, (text + note)[:4090], PNL_LIST_MARKUP)
+    else:
+        await show(q, (pnl.home_text(user.id) + note)[:4090], PNL_MARKUP)
+
+
+async def performance_view(q, user, session) -> None:
+    """Refresh saved outcomes and present a concise performance overview."""
+    note = ""
+    try:
+        await pnl.refresh_all(user.id, session)
+    except Exception as e:
+        log.warning("performance refresh failed: %s", e)
+        note = "\n\n⚠️ Couldn't refresh unresolved results; showing the last saved figures."
+    a = pnl.account(user.id)
+    r = pnl.replay(a)
+    settled = r["wins"] + r["losses"]
+    direct = sum(row["direct"] for row in r["rows"])
+    mtg = sum(row["mtg"] for row in r["rows"])
+    pending = sum(row["pending"] for row in r["rows"])
+    skipped = sum(row["skipped"] for row in r["rows"])
+    roi = r["pnl"] / r["start"] * 100 if r["start"] else 0.0
+    lines = ["📊 FALCON EYE PERFORMANCE", LINE,
+             f"💵 Simulated balance: {pnl.money(r['balance'])}",
+             f"📈 Net PNL: {pnl.signed(r['pnl'])} ({roi:+.1f}%)",
+             f"🎯 Settled: {r['trades']} · Wins {r['wins']} · Losses {r['losses']} · Ties {r['ties']}",
+             f"✅ Direct wins: {direct} · 🔁 MTG wins: {mtg}",
+             f"📉 Win rate: {pnl._rate(r['wins'], r['losses'])}",
+             f"📚 Saved lists: {len(r['rows'])} · Pending: {pending} · Skipped: {skipped}",
+             f"⛰ Peak: {pnl.money(r['peak'])} · Max drawdown: {pnl.money(r['max_dd'])}"]
+    if r["blocked"]:
+        lines.append("⏳ Pending results may change later figures.")
+    lines += [LINE, "Based on checked signal history and demo PNL settings."]
+    markup = InlineKeyboardMarkup([
+        [btn("🔄 Refresh", "performance", "success"), btn("💰 PNL Details", "pnl", "primary")],
+        [btn("📚 Balance by List", "pnl:lists", "primary")],
+        [btn("Back to Home", "home", "danger")],
+    ])
+    await show(q, ("\n".join(lines) + note)[:4090], markup)
+
+
+def top_falcons_text() -> str:
+    """Build today's leaderboard from unique saved-checker and posted live signals."""
+    today = signals.feed_to_display(signals.now_feed()).date()
+    outcomes: dict[str, dict[tuple, str]] = {}
+
+    def add_signal(uid, item, require_sent: bool = False) -> None:
+        if require_sent and item.get("status") not in ("pending", "sent"):
+            return
+        try:
+            entry = datetime.fromisoformat(item["entry"])
+            if signals.feed_to_display(entry).date() != today:
+                return
+        except (KeyError, TypeError, ValueError):
+            return
+        broker = item.get("broker", "quotex")
+        key = (broker, item.get("pair", ""), entry.isoformat(), item.get("side", ""))
+        result = item.get("result") or "PENDING"
+        user_outcomes = outcomes.setdefault(str(uid), {})
+        settled_codes = {"WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE"}
+        if user_outcomes.get(key) in settled_codes and result not in settled_codes:
+            return
+        user_outcomes[key] = result
+
+    db = signals._db()
+    for uid, saved in db.items():
+        if str(uid).startswith("_"):
+            continue
+        try:
+            chat = signals._chat(db, int(uid))
+        except (TypeError, ValueError):
+            continue
+        for saved_list in chat.get("lists", []):
+            for item in saved_list.get("signals", []):
+                add_signal(uid, item)
+
+    # PNL keeps checked lists beyond the shorter Saved Lists window, preserving today's totals.
+    for uid, ledger in pnl._load().items():
+        if str(uid).startswith("_") or not isinstance(ledger, dict):
+            continue
+        for saved_list in ledger.get("lists", {}).values():
+            for item in saved_list.get("signals", []):
+                add_signal(uid, item)
+
+    for session in live._load().values():
+        if not isinstance(session, dict) or "user_id" not in session:
+            continue
+        for item in session.get("items", []):
+            add_signal(session["user_id"], item, require_sent=True)
+
+    user_records = {str(uid): rec for uid, rec in accounts.users_summary()["recent"]}
+    ranked = []
+    for uid, items in outcomes.items():
+        codes = list(items.values())
+        wins = sum(code in ("WIN", "WIN1") for code in codes)
+        losses = sum(code in ("LOSS", "LOSS_TIE") for code in codes)
+        ties = sum(code == "TIE" for code in codes)
+        total = len(codes)
+        settled = wins + losses
+        pending = total - settled - ties
+        rate = wins / settled * 100 if settled else 0.0
+        record = user_records.get(uid, {})
+        name = " ".join(str(record.get("name") or f"User {uid}").split())[:60]
+        username = record.get("username")
+        ranked.append({"uid": uid, "name": name, "username": username, "total": total,
+                       "wins": wins, "losses": losses, "ties": ties, "pending": pending, "rate": rate})
+    ranked.sort(key=lambda row: (-row["wins"], -row["rate"], -row["total"], row["uid"]))
+
+    lines = [f"🏆 TOP 10 FALCONS · {today:%Y-%m-%d}", LINE,
+             "Ranked by today's recorded wins · ties and pending signals shown separately."]
+    for rank, row in enumerate(ranked[:10], 1):
+        username = "@" + row["username"] if row["username"] else "username not recorded yet"
+        lines += [f"\n{rank}. 👻 {row['name']}  {username}",
+                  f"📊 Total: {row['total']} · Win rate: {row['rate']:.1f}%",
+                  f"✅ Wins: {row['wins']} · ❌ Losses: {row['losses']} · ➖ Ties: {row['ties']} · ⏳ Pending: {row['pending']}",
+                  f"🆔 Telegram ID: {row['uid']}"]
+    if not ranked:
+        lines += ["\nNo recorded signals for today yet."]
+    return "\n".join(lines)[:3900]
+
+
+TOP_FALCONS_MARKUP = InlineKeyboardMarkup([
+    [btn("🔄 Refresh", "topfalcons", "success")],
+    [btn("Back to Home", "home", "danger")],
+])
+
+
+async def refresh_top_falcon_profiles(bot, text: str) -> None:
+    """Fill missing usernames from Telegram chat profiles where available."""
+    user_ids = [int(x) for x in re.findall(r"🆔 Telegram ID: (\d+)", text)]
+    missing = [uid for uid in user_ids if not accounts.get(uid).get("username")]
+    if not missing:
+        return
+    results = await asyncio.gather(
+        *(asyncio.wait_for(bot.get_chat(uid), timeout=4) for uid in missing),
+        return_exceptions=True)
+    for uid, profile in zip(missing, results):
+        if isinstance(profile, Exception):
+            continue
+        name = " ".join(x for x in (profile.first_name, profile.last_name) if x)
+        accounts.update_profile(uid, name, profile.username)
+
+
+async def refresh_subscriber_profiles(bot) -> None:
+    """Fetch missing display names for subscribers whose IDs were granted manually."""
+    subs = accounts.all_subscribers()
+    missing = [int(uid) for uid, rec in subs.items() if not str(rec.get("name") or "").strip()
+               or str(rec.get("name") or "").strip() == "?"]
+    if not missing:
+        return
+    results = await asyncio.gather(
+        *(asyncio.wait_for(bot.get_chat(uid), timeout=4) for uid in missing),
+        return_exceptions=True)
+    for uid, profile in zip(missing, results):
+        if isinstance(profile, Exception):
+            log.info("Could not fetch Telegram profile for subscriber %s: %s", uid, profile)
+            continue
+        name = " ".join(x for x in (profile.first_name, profile.last_name) if x).strip()
+        accounts.update_profile(uid, name, profile.username)
+
+
+def admin_text() -> str:
+    sm = accounts.users_summary()
+    running = live.active_sessions()
+    pend = sum(live.pending_count(x["id"]) for x in running)
+    mode = "VIP ONLY" if accounts.require_vip() else "OPEN (everyone)"
+    maintenance = "🔴 ON · regular users blocked" if accounts.maintenance_mode() else "🟢 OFF · user access enabled"
+    persistent = bool(os.getenv("BOT_DATA_DIR") or os.getenv("RAILWAY_VOLUME_MOUNT_PATH"))
+    storage_status = ("✅ Persistent data volume detected" if persistent else
+                      "⚠️ No persistent volume · Railway redeploys can reset member access")
+    return ("🛠 ADMIN PANEL\n" + LINE + "\n"
+            f"👥 Users seen: {sm['total']}\n"
+            f"⭐ Active subscribers: {sm['active']} · Expired: {sm['expired']}\n"
+            f"🔒 Access mode: {mode}\n"
+            f"🧰 Maintenance: {maintenance}\n"
+            f"💾 Member database: {storage_status}\n"
+            f"📡 Live sessions: {len(running)} ({pend} signals pending)\n" + LINE)
+
+
+def subs_text() -> str:
+    subs = accounts.all_subscribers()
+    rows = []
+    for u, r in list(subs.items())[:40]:
+        plan, st, exp = accounts.status(int(u))
+        rows.append(f"{r.get('name') or 'Name unavailable'} · {u}\n   {plan} · {st} · {exp}")
+    return "👥 SUBSCRIBERS\n" + LINE + "\n" + ("\n".join(rows) or "No subscribers yet.")
+
+
+def users_text() -> str:
+    rec = accounts.users_summary()["recent"][:15]
+    rows = [f"{r.get('name', '?')} · {u} · {accounts.status(int(u))[0]}" for u, r in rec]
+    return "🆕 RECENT USERS\n" + LINE + "\n" + ("\n".join(rows) or "Nobody yet.") + "\n\nTap ➕ Grant Access and send: USER_ID lifetime"
+
+
+def live_preview_text(sigs: list, channel_title: str) -> tuple[str, int]:
+    now = signals.now_feed()
+    ok = [x for x in sigs if live.classify_entry(x.entry, now) == "ok"]
+    lines = ["📡 LIVE PREVIEW", LINE,
+             f"📣 {channel_title} · {len(ok)} to post · {len(sigs) - len(ok)} already passed",
+             f"⏱ Each signal is posted {live.LEAD_SECONDS}s before its entry ({signals.tz_label()})", LINE]
+    for x in sorted(sigs, key=lambda y: y.entry):
+        t = signals.feed_to_display(datetime.fromisoformat(x.entry)).strftime("%H:%M")
+        mark = "✅" if live.classify_entry(x.entry, now) == "ok" else "⏭"
+        lines.append(f"{mark} {t}  {(x.name or x.pair).upper()}  {x.side}")
+    return "\n".join(lines)[:3900], len(ok)
+
+
+def schedule_live(app, sid: int, idx: int) -> None:
+    """Schedules the post AND (later) the result check for one signal."""
+    it = live.item(sid, idx)
+    if not it or it["status"] != "pending":
+        return
+    app.job_queue.run_once(live_job, when=live.delay_for(it, signals.now_feed()),
+                           data={"sid": sid, "idx": idx}, name=f"live:{sid}:{idx}")
+    schedule_result(app, sid, idx)
+
+
+def schedule_result(app, sid: int, idx: int, attempt: int = 0, delay: float | None = None) -> None:
+    it = live.item(sid, idx)
+    if not it:
+        return
+    when = live.result_delay(it, signals.now_feed()) if delay is None else delay
+    app.job_queue.run_once(result_job, when=when, data={"sid": sid, "idx": idx, "attempt": attempt},
+                           name=f"liveres:{sid}:{idx}:{attempt}")
+
+
+async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Posts one signal to the connected channel at its scheduled time."""
+    sid, idx = context.job.data["sid"], context.job.data["idx"]
+    sess, it = live.get(sid), live.item(sid, idx)
+    if not sess or not it or it["status"] != "pending":
+        return                                       # cancelled or already handled
+    if live.classify_entry(it["entry"], signals.now_feed()) == "missed":
+        live.set_status(sid, idx, "missed")          # too late to be useful (e.g. bot was down)
+    else:
+        try:
+            side = it["side"].upper()
+            trade_sticker = live.LIVE_STICKERS.get(side.lower())
+            if trade_sticker:
+                try:
+                    await context.bot.send_sticker(sess["channel_id"], trade_sticker)
+                except Exception:
+                    log.exception("live direction sticker failed for session %s signal %s", sid, idx)
+            caption = live.format_message(it, sess)
+            if (sess.get("meta") or {}).get("message_mode") == "text":
+                await context.bot.send_message(sess["channel_id"], caption)
+            else:
+                try:
+                    payload = await feed.api_get(context.application.bot_data["session"], "/candles",
+                                                 pair=it["pair"], count=60, broker=it.get("broker", "quotex"))
+                    candles = feed.parse_candles(payload, it.get("broker", "quotex"))
+                    if candles is None or candles[["open", "close"]].dropna().empty:
+                        raise ValueError("feed returned no usable OHLC candles")
+                    photo = await asyncio.to_thread(chart.render_signal_chart, candles, it, sess)
+                    await context.bot.send_photo(sess["channel_id"], photo=InputFile(photo, filename="falcon-eye-signal.png"),
+                                                 caption=caption)
+                except Exception:
+                    log.exception("live chart image unavailable; sending text signal for session %s signal %s", sid, idx)
+                    await context.bot.send_message(sess["channel_id"], caption)
+            live.set_status(sid, idx, "sent")
+        except Exception as e:
+            live.set_status(sid, idx, "failed")
+            log.exception("live post failed")
+            try:
+                await context.bot.send_message(sess["user_id"], f"⚠️ Couldn't post the {it['name']} signal: {e}")
+            except Exception:
+                pass
+    await finish_check(context.bot, sid)
+
+
+async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """After the entry candle (and the MTG 1 candle, if needed) has closed: post that signal's result."""
+    d = context.job.data
+    sid, idx, attempt = d["sid"], d["idx"], d.get("attempt", 0)
+    sess, it = live.get(sid), live.item(sid, idx)
+    if not sess or not it or it["status"] != "sent" or it.get("result"):
+        return                                       # not posted (or cancelled), or already has a result
+    sg = signals.Signal(it["pair"], it["entry"], it["side"], name=it["name"])
+    sg.broker = it.get("broker", "quotex")
+    try:
+        await signals.check_signals(context.application.bot_data["session"], [sg])
+        code = sg.result
+    except Exception as e:
+        log.warning("live result check failed: %s", e)
+        code = "NO DATA"
+    if code in ("PENDING", "MTG_WAIT", "NO DATA"):
+        if attempt < live.RESULT_RETRIES:            # feed still catching up, or MTG candle not closed yet
+            if code == "MTG_WAIT" and not it.get("mtg_posted"):
+                side = it["side"].lower()
+                mtg_sticker = live.LIVE_STICKERS.get(f"{side}_mtg")
+                try:
+                    if mtg_sticker:
+                        await context.bot.send_sticker(sess["channel_id"], mtg_sticker)
+                    await context.bot.send_message(
+                        sess["channel_id"],
+                        f"🔁 MTG 1 ENTRY · {it['name'].upper()} · {it['side']} · "
+                        f"{signals.tz_label()} {signals.feed_to_display(datetime.fromisoformat(it['entry']) + timedelta(minutes=1)):%H:%M} · "
+                        "60 SEC COUNTDOWN")
+                    it["mtg_posted"] = True
+                    db = live._load()
+                    db[str(sid)]["items"][idx]["mtg_posted"] = True
+                    live._save(db)
+                except Exception:
+                    log.exception("live MTG notification failed for session %s signal %s", sid, idx)
+            now = signals.now_feed()
+            wait = live.RESULT_RETRY_SECONDS
+            if code == "MTG_WAIT":
+                mtg_ready = datetime.fromisoformat(it["entry"]) + timedelta(seconds=120 + signals.SETTLE_SECONDS + 2)
+                wait = max(5.0, (mtg_ready - now).total_seconds())
+            schedule_result(context.application, sid, idx, attempt + 1, wait)
+            return
+        code = "NO DATA"                             # gave up: say so honestly instead of guessing
+    # Retain the exact settled candle prices so the channel result can show open → close.
+    result_candles = None
+    try:
+        shift = timedelta(0) if signals.CANDLE_TIME_IS_OPEN else timedelta(minutes=1)
+        entry_key = datetime.fromisoformat(it["entry"]) + shift
+        payload = await feed.api_get(context.application.bot_data["session"], "/candles",
+                                     pair=it["pair"], count=60, broker=it.get("broker", "quotex"))
+        px_df = feed.parse_candles(payload, it.get("broker", "quotex"))
+        result_candles = px_df
+        result_key = entry_key + (pd.Timedelta(minutes=1) if code in ("WIN1", "LOSS", "LOSS_TIE") else pd.Timedelta(0))
+        result_key = pd.Timestamp(result_key)
+        if px_df is not None and result_key in px_df.index:
+            entry_key = pd.Timestamp(entry_key)
+            if entry_key in px_df.index:
+                it["entry_price"] = float(px_df.loc[entry_key, "open"])
+            it["result_open"] = float(px_df.loc[result_key, "open"])
+            it["price_open"] = float(px_df.loc[result_key, "open"])
+            it["price_close"] = float(px_df.loc[result_key, "close"])
+    except Exception:
+        log.debug("Could not attach candle prices to live result", exc_info=True)
+    if it.get("price_open") is not None or it.get("price_close") is not None:
+        db = live._load()
+        db[str(sid)]["items"][idx].update({k: it.get(k) for k in
+                                           ("entry_price", "result_open", "price_open", "price_close")})
+        live._save(db)
+    live.set_result(sid, idx, code)
+    sess = live.get(sid)
+    try:
+        result_sticker_key = {
+            "WIN": "direct_win", "WIN1": "mtg_win", "TIE": "tie",
+            "LOSS_TIE": "tie", "LOSS": "lose",
+        }.get(code)
+        result_sticker = live.LIVE_STICKERS.get(result_sticker_key or "")
+        if result_sticker:
+            try:
+                await context.bot.send_sticker(sess["channel_id"], result_sticker)
+            except Exception:
+                log.exception("live result sticker failed for session %s signal %s", sid, idx)
+        result_item = live.item(sid, idx)
+        caption = live.format_result(result_item, sess)
+        if ((sess.get("meta") or {}).get("message_mode") != "text" and result_candles is not None
+                and not result_candles[["open", "close"]].dropna().empty):
+            try:
+                photo = await asyncio.to_thread(chart.render_signal_chart, result_candles, result_item, sess, True)
+                await context.bot.send_photo(sess["channel_id"],
+                                             photo=InputFile(photo, filename="falcon-eye-result.png"),
+                                             caption=caption)
+            except Exception:
+                log.exception("live result chart unavailable; sending text result for session %s signal %s", sid, idx)
+                await context.bot.send_message(sess["channel_id"], caption)
+        else:
+            await context.bot.send_message(sess["channel_id"], caption)
+    except Exception as e:
+        log.exception("live result post failed")
+        try:
+            await context.bot.send_message(sess["user_id"], f"⚠️ Couldn't post a result ({it['name']}): {e}")
+        except Exception:
+            pass
+    await finish_check(context.bot, sid)
+
+
+async def finish_check(tg_bot, sid: int) -> None:
+    """When every signal is posted and resolved: send the session report (channel) and a short note (owner)."""
+    sess = live.get(sid)
+    if not sess or sess.get("report_sent", True) or not live.session_complete(sid):
+        return
+    live.set_report_sent(sid)                        # first, so two jobs finishing together can't double-post
+    t = live.tally(sess)
+    report = live.format_report(sess) if t["total"] else None
+    report_posted = not report
+    if report:
+        try:
+            await tg_bot.send_message(sess["channel_id"], report)
+            report_posted = True
+        except Exception as e:
+            log.exception("session report post failed")
+            report = f"⚠️ Couldn't post the session report to the channel ({e}). Here it is:\n\n" + report
+        else:
+            report = None
+    if report_posted and live.SESSION_CLOSE_STICKER:
+        try:
+            await tg_bot.send_sticker(sess["channel_id"], live.SESSION_CLOSE_STICKER)
+        except Exception:
+            log.exception("live session close sticker failed for session %s", sid)
+    settled = t["wins"] + t["losses"]
+    note = (f"📡 Live session finished: {t['total']} posted · {t['wins']}W · {t['losses']}L"
+            + (f" · win rate {t['wins'] / settled * 100:.1f}%" if settled else "")
+            + (f" · {t['skipped']} skipped" if t["skipped"] else ""))
+    try:
+        await tg_bot.send_message(sess["user_id"], note if not report else note + "\n\n" + report)
+    except Exception:
+        pass
+
+
+def dash(user) -> str:
+    return accounts.dashboard_text(user.id, user.full_name or "Trader", BOT_NAME)
+
+
+async def guard(update: Update) -> bool:
+    """True if this user may use the bot (always true unless REQUIRE_VIP=true)."""
+    if accounts.maintenance_mode() and update.effective_user.id not in accounts.ADMIN_IDS:
+        await update.effective_message.reply_text(
+            f"🧰 The bot is temporarily unavailable for maintenance. Please try again later or contact {accounts.ADMIN_CONTACT}.")
+        return False
+    if accounts.has_access(update.effective_user.id):
+        return True
+    await update.effective_message.reply_text(
+        f"🔒 A subscription is required. Contact {accounts.ADMIN_CONTACT}.\nYour ID: {update.effective_user.id}")
+    return False
+
+
+async def maintenance_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Stop every non-admin message/callback while maintenance mode is on."""
+    user = update.effective_user
+    if user is None:
+        return
+    if not accounts.maintenance_mode() or user.id in accounts.ADMIN_IDS:
+        accounts.touch(user.id, user.full_name or "", user.username)
+        return
+    message = "🧰 The bot is temporarily unavailable for maintenance. Please try again later or contact " + accounts.ADMIN_CONTACT + "."
+    if update.callback_query:
+        await update.callback_query.answer("Bot is under maintenance. Please try again later.", show_alert=True)
+    elif update.effective_message:
+        await update.effective_message.reply_text(message)
+    raise ApplicationHandlerStop
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(dash(update.effective_user), reply_markup=menu_for(update.effective_user.id), parse_mode="HTML")
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(HELP_TEXT, reply_markup=menu_for(update.effective_user.id))
+
+
+def _admin_only(update: Update) -> bool:
+    return update.effective_user.id in accounts.ADMIN_IDS
+
+
+async def grant_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _admin_only(update):
+        return
+    parsed = parse_grant_request(" ".join(context.args))
+    if not parsed:
+        await update.message.reply_text("Usage: /grant ID1,ID2,... DAYS\nExample: /grant 123456789,987654321 30\nFor lifetime: /grant 123456789,987654321 lifetime")
+        return
+    uids, days = parsed
+    count = accounts.grant_many(uids, days)
+    await update.message.reply_text(f"✅ Access granted to {count} member(s) for {'lifetime' if days is None else f'{days} days'}.")
+
+
+async def revoke_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _admin_only(update):
+        return
+    if not context.args or not context.args[0].lstrip("-").isdigit():
+        await update.message.reply_text("Usage: /revoke USER_ID")
+        return
+    ok = accounts.revoke(int(context.args[0]))
+    await update.message.reply_text("Revoked." if ok else "That user had no plan.")
+
+
+async def subs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _admin_only(update):
+        return
+    await refresh_subscriber_profiles(context.bot)
+    subs = accounts.all_subscribers()
+    lines = [f"{r.get('name') or 'Name unavailable'} · {u} · "
+             f"{accounts.status(int(u))[0]} · {accounts.status(int(u))[1]} · {accounts.status(int(u))[2]}"
+             for u, r in subs.items()]
+    await update.message.reply_text("\n".join(lines) or "No subscribers yet.")
+
+
+connect_wait: set[int] = set()            # chats expected to send a channel (forward / ID / @username)
+
+CONNECT_HELP = (
+    "1) Add this bot to your channel as an admin with permission to post messages.\n"
+    "2) Then do ONE of these:\n"
+    "   • forward any post from your channel to me (easiest)\n"
+    "   • send the channel ID (looks like -1001234567890)\n"
+    "   • send the @username of a public channel"
+)
+
+
+def id_candidates(raw: str) -> list:
+    """Accepts @username, username, -1001234567890, or the short forms 1234567890 / -1234567890."""
+    raw = raw.strip()
+    if re.fullmatch(r"-?\d+", raw):
+        n = int(raw)
+        out = [n]
+        if not str(n).startswith("-100"):
+            out.append(int("-100" + str(abs(n))))          # Telegram's channel/supergroup form
+        return out
+    if re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{3,}", raw):
+        return [raw if raw.startswith("@") else "@" + raw]
+    return []
+
+
+def forwarded_chat_id(msg):
+    """Chat id of the channel/group a message was forwarded from (PTB 21+ and older versions)."""
+    origin = getattr(msg, "forward_origin", None)
+    chat = getattr(origin, "chat", None) if origin is not None else None
+    if chat is None:
+        chat = getattr(msg, "forward_from_chat", None)
+    return chat.id if chat is not None else None
+
+
+async def try_connect(tg_bot, uid: int, raw: str) -> tuple[bool, str]:
+    cands = id_candidates(raw)
+    if not cands:
+        return False, "That doesn't look like a channel.\n\n" + CONNECT_HELP
+    chat, last_err = None, None
+    for c in cands:
+        try:
+            chat = await tg_bot.get_chat(c)
+            break
+        except Exception as e:
+            last_err = e
+    if chat is None:
+        return False, (f"❌ Telegram couldn't find that chat ({last_err}).\n\n"
+                       "Check that:\n• the bot was added to the channel as an ADMIN\n"
+                       "• the ID is the full ID starting with -100\n"
+                       "• it is YOUR channel's ID (not the example from a screenshot)\n\n"
+                       "Easiest fix: forward any post from your channel to me.")
+    # the person must own/admin the channel (checked first, so nothing about the channel leaks to others)
+    try:
+        um = await tg_bot.get_chat_member(chat.id, uid)
+    except Exception as e:
+        return False, (f"❌ I couldn't confirm you're an admin there ({e}).\n"
+                       "I can only see a channel's admins once the bot itself is an admin of it. Add the bot as an admin, then try again.")
+    if um.status not in ("creator", "administrator"):
+        return False, "❌ Only an admin of that channel can connect it."
+    title = chat.title or str(chat.id)
+    try:
+        me = await tg_bot.get_me()
+        bm = await tg_bot.get_chat_member(chat.id, me.id)
+    except Exception as e:
+        return False, f"❌ I found “{title}” but can't read my own role there ({e}). Add the bot as an admin."
+    if getattr(chat, "type", "channel") == "channel":
+        if bm.status != "administrator" or getattr(bm, "can_post_messages", True) is False:
+            return False, f"❌ I'm in “{title}” but not allowed to post. Make me an admin with “Post messages” turned on."
+    elif bm.status not in ("administrator", "member"):
+        return False, f"❌ I'm not a member of “{title}”. Add me first."
+    accounts.set_channel(uid, chat.id, title)
+    return True, (f"✅ Connected: {title}\nID: {chat.id}\n"
+                  "After generating a list, tap 📣 Post to Channel, or use 📡 Future Live Signal.")
+
+
+async def connect_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/connect (then forward a post / send ID) or /connect <id|@username>."""
+    if not await guard(update):
+        return
+    chat_id = update.effective_chat.id
+    if not context.args:
+        connect_wait.add(chat_id)
+        await update.message.reply_text("To connect a channel:\n" + CONNECT_HELP)
+        return
+    ok, msg = await try_connect(context.bot, update.effective_user.id, context.args[0])
+    if ok:
+        connect_wait.discard(chat_id)
+    await update.message.reply_text(msg, reply_markup=menu_for(update.effective_user.id) if ok else None)
+
+
+async def disconnect_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    accounts.clear_channel(update.effective_user.id)
+    await update.message.reply_text("Channel disconnected.")
+
+
+async def markets_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    open_m = await markets(context.application.bot_data["session"])
+    rows = sorted(open_m.values(), key=lambda m: -float(m.get("payout_percent", 0)))
+    lines = [f"{m['symbol']}  {m.get('payout_percent')}%" for m in rows if
+             float(m.get("payout_percent", 0)) >= MIN_PAYOUT]
+    text = f"{len(open_m)} pairs open. Showing payout >= {MIN_PAYOUT:.0f}%:\n" + "\n".join(lines)
+    await update.message.reply_text(text[:4000])
+
+
+async def watch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("Usage: /watch EURUSD_otc")
+        return
+    open_m = await markets(context.application.bot_data["session"])
+    sym = resolve_symbol(context.args[0], open_m)
+    if not sym:
+        await update.message.reply_text("Pair not found or closed. See /markets.")
+        return
+    watchlist.setdefault(sym, set()).add(update.effective_chat.id)
+    await update.message.reply_text(f"Watching {sym} ✅")
+
+
+async def unwatch(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("Usage: /unwatch EURUSD_otc")
+        return
+    for sym in list(watchlist):
+        if sym.lower() == context.args[0].lower():
+            watchlist[sym].discard(update.effective_chat.id)
+    await update.message.reply_text("Done.")
+
+
+async def watchall(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    watch_all.add(update.effective_chat.id)
+    await update.message.reply_text(
+        f"Scanning all open pairs with payout >= {MIN_PAYOUT:.0f}% ✅\n"
+        "This can be busy. Raise MIN_PAYOUT in .env to narrow it."
+    )
+
+
+async def unwatchall(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    watch_all.discard(update.effective_chat.id)
+    await update.message.reply_text("Stopped scanning all pairs.")
+
+
+async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    cid = update.effective_chat.id
+    mine = [s for s, c in watchlist.items() if cid in c]
+    extra = " + ALL open pairs" if cid in watch_all else ""
+    await update.message.reply_text("Watching: " + (", ".join(mine) or "nothing") + extra)
+
+
+async def check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("Usage: /check EURUSD_otc")
+        return
+    session = context.application.bot_data["session"]
+    open_m = await markets(session)
+    sym = resolve_symbol(context.args[0], open_m)
+    if not sym:
+        await update.message.reply_text("Pair not found or closed. See /markets.")
+        return
+    close = await feed.get_close_series(session, sym)
+    if close is None:
+        await update.message.reply_text("Couldn't parse candles. Try /raw to inspect the response.")
+        return
+    r = feed.rsi(close)
+    fast = close.ewm(span=feed.FAST_EMA, adjust=False).mean()
+    slow = close.ewm(span=feed.SLOW_EMA, adjust=False).mean()
+    trend = "up" if fast.iloc[-1] > slow.iloc[-1] else "down"
+    await update.message.reply_text(
+        f"{sym} (M1)\nPrice: {close.iloc[-1]:.5f}\nRSI: {r.iloc[-1]:.1f}\n"
+        f"EMA{feed.FAST_EMA}/{feed.SLOW_EMA} trend: {trend}\n"
+        f"Payout: {open_m[sym].get('payout_percent')}%"
+    )
+
+
+async def raw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show raw API output so you can verify the real field names."""
+    if not context.args:
+        await update.message.reply_text("Usage: /raw EURUSD_otc")
+        return
+    session = context.application.bot_data["session"]
+    pair = context.args[0]
+    try:
+        c = await feed.api_get(session, "/candles", pair=pair, count=2)
+        t = await feed.api_get(session, "/tick", pair=pair)
+        await update.message.reply_text(
+            "CANDLES:\n" + json.dumps(c, indent=1)[:1800] +
+            "\n\nTICK:\n" + json.dumps(t, indent=1)[:1800]
+        )
+    except Exception as e:
+        await update.message.reply_text(f"Error: {e}")
+
+
+# ---------- Future Signals / Signal Checker ----------
+def deep_analysis_text(done: int, total: int, pair: str | None, found: int, note: str = "") -> str:
+    pct = int(done / total * 100) if total else 0
+    filled = min(8, pct * 8 // 100)
+    bar = "▰" * filled + "▱" * (8 - filled)
+    name = pair.replace("_otc", " OTC") if pair else "Preparing…"
+    return (
+        "⚡ DEEP ANALYSIS ⚡\n"
+        f"🔄 {BOT_NAME} · {pct}%\n"
+        f"📊 {bar}\n"
+        f"🎯 {name} · {done}/{total} · 🚀 {found}\n"
+        "↳ Scanning Multi-Day History" + (f"\n{note}" if note else "")
+    )
+
+
+async def run_future(message, chat_id: int, session, hours: int | None = None,
+                     market: str = "both", status_msg=None, pairs: list[str] | None = None,
+                     min_conf: float | None = None, minutes: int | None = None, window=None,
+                     min_payout: float | None = None, broker: str = "quotex") -> None:
+    if broker == "pocket_option":
+        po_history = await pocket_option_history_progress(session)
+        if not po_history.get("available") or po_history["ready"] < po_history["total"] or not po_history["total"]:
+            text = pocket_option_coming_soon(po_history)
+            target = status_msg or message
+            try:
+                await target.edit_text(text)
+            except Exception:
+                await message.reply_text(text)
+            return
+    wait = deep_analysis_text(0, 0, None, 0,
+                              "Loading history only for selected pairs; first fetch may take longer.")
+    if status_msg is not None:
+        await status_msg.edit_text(wait)
+        status = status_msg
+    else:
+        status = await message.reply_text(wait)
+    last_edit = [float("-inf")]
+    progress_state = {"done": 0, "total": 0, "pair": None, "found": 0, "updated": time.monotonic()}
+
+    async def progress_heartbeat() -> None:
+        while True:
+            await asyncio.sleep(8)
+            try:
+                await status.edit_text(deep_analysis_text(
+                    progress_state["done"], progress_state["total"], progress_state["pair"],
+                    progress_state["found"], "Still fetching selected-pair history and analyzing candles."))
+            except Exception:
+                pass
+
+    heartbeat = asyncio.create_task(progress_heartbeat(), name="future-progress-heartbeat")
+
+    async def progress(done: int, total: int, pair: str, found: int) -> None:
+        progress_state.update(done=done, total=total, pair=pair, found=found, updated=time.monotonic())
+        now_t = time.monotonic()
+        if done < total and now_t - last_edit[0] < PROGRESS_EDIT_SECONDS:
+            return                                   # skip: avoid Telegram flood limits
+        last_edit[0] = now_t
+        await status.edit_text(deep_analysis_text(done, total, pair, found))
+
+    try:
+        text, sigs, meta = await signals.generate_future(session, hours, market=market, pairs=pairs,
+                                                         progress=progress, min_conf=min_conf,
+                                                         minutes=minutes, window=window, min_payout=min_payout,
+                                                         broker=broker)
+        if sigs:
+            signals.save_list(chat_id, sigs, dict(meta or {}, text=text,
+                                                  origin="bot_generated",
+                                                  list_uid=f"future-{chat_id}-{uuid.uuid4().hex}"))
+    except Exception as e:
+        log.exception("future failed")
+        await status.edit_text(f"Couldn't build the list: {e}")
+        return
+    finally:
+        heartbeat.cancel()
+        try:
+            await heartbeat
+        except asyncio.CancelledError:
+            pass
+    await status.delete()
+    parts = list(signals.chunks(text))
+    for i, part in enumerate(parts):
+        last = i == len(parts) - 1
+        await message.reply_text(part, reply_markup=result_markup(chat_id, bool(sigs)) if last else None,
+                                 parse_mode="HTML")
+
+
+async def send_summary(message, chat_id: int, text: str, controls: bool = True) -> None:
+    markup = summary_markup(chat_id) if controls else None
+    parts = list(signals.chunks(text))
+    for i, part in enumerate(parts):
+        await message.reply_text(part, reply_markup=markup if i == len(parts) - 1 else None,
+                                 parse_mode="HTML")
+
+
+async def maybe_send_future_session_report(bot, chat_id: int, meta: dict | None,
+                                          sigs: list, session) -> bool:
+    """Post a generated-list report once, after every signal has a final result."""
+    if not meta or meta.get("origin") != "bot_generated" or not meta.get("list_uid"):
+        return False
+    settled = {"WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE"}
+    if not sigs or any(signal.result not in settled for signal in sigs):
+        return False
+    acct = accounts.get(chat_id)
+    channel_id = acct.get("channel_id")
+    if not channel_id:
+        return False
+    if meta.get("session_report_sent"):
+        return False
+    try:
+        await bot.send_message(channel_id, signals.format_session_report(meta, sigs))
+        signals.mark_session_report_sent(chat_id, meta["list_uid"])
+        meta["session_report_sent"] = True
+        return True
+    except Exception:
+        log.exception("future list session report post failed for list %s", meta["list_uid"])
+        return False
+
+
+async def edit_summary(q, chat_id: int, session) -> None:
+    user_id = q.from_user.id if getattr(q, "from_user", None) else chat_id
+    """Refresh Results / open a saved list: edit the summary IN PLACE. Never posts a new message.
+    Problems and 'nothing changed' are shown as a small popup instead."""
+    msg = q.message
+    meta, sigs = signals.load_active(chat_id)
+    if not sigs:
+        await q.answer("No saved list yet.", show_alert=True)
+        return
+    try:
+        await signals.check_signals(session, sigs)
+        signals.update_active(chat_id, sigs)
+    except Exception as e:
+        await q.answer(f"Check failed: {e}"[:190], show_alert=True)
+        return
+    extra = await pnl_update(user_id, meta["id"], meta, sigs, session)
+    await maybe_send_future_session_report(q.get_bot(), chat_id, meta, sigs, session)
+    text = signals.format_summary(meta, sigs, extra)[:4090]
+    visible_text = html.unescape(re.sub(r"</?pre>", "", text))
+    if visible_text.strip() == (msg.text or "").strip():
+        await q.answer("No new results yet")        # identical text: Telegram would reject the edit anyway
+        return
+    try:
+        await msg.edit_text(text, reply_markup=summary_markup(chat_id), parse_mode="HTML")
+    except Exception as e:                           # e.g. "message is not modified"
+        log.info("summary edit skipped: %s", e)
+    await q.answer()
+
+
+async def run_checker(message, chat_id: int, session) -> None:
+    independent_paste.discard(chat_id)
+    meta, sigs = signals.load_active(chat_id)
+    if not sigs:
+        checker_choice.pop(chat_id, None)
+        independent_paste.discard(chat_id)
+        awaiting_paste.add(chat_id)
+        await message.reply_text("Choose broker, then paste signals to check:", reply_markup=InlineKeyboardMarkup([
+            [btn("🔵 Quotex", "cb:quotex", "primary"), btn("🟣 Pocket Option", "cb:pocket_option", "success")]
+        ]))
+        return
+    await message.reply_text("Select a broker to check the current list, or paste another list separately:", reply_markup=InlineKeyboardMarkup([
+        [btn("🔵 Check with Quotex", "cb:quotex", "primary"), btn("🟣 Check with Pocket Option", "cb:pocket_option", "success")],
+        [btn("📋 Paste a Separate List", "checker:paste", "success")],
+    ]))
+
+
+async def run_checker_for_broker(message, chat_id: int, session, broker: str) -> None:
+    if broker == "pocket_option":
+        po_history = await pocket_option_history_progress(session)
+        if not po_history.get("available") or po_history["ready"] < po_history["total"] or not po_history["total"]:
+            await message.reply_text(pocket_option_coming_soon(po_history))
+            return
+    meta, sigs = signals.load_active(chat_id)
+    if not sigs:
+        await message.reply_text(
+            "No saved list yet. Tap Future Signals first, or paste a list to check, one per line:\n"
+            "14:05 EURUSD_otc CALL\n14:09 GBPUSD_otc PUT", reply_markup=menu_for(chat_id))
+        return
+    try:
+        await signals.check_signals(session, sigs, broker=broker)
+        for signal in sigs:
+            signal.broker = broker
+        signals.update_active(chat_id, sigs)
+    except Exception as e:
+        await message.reply_text(f"Check failed: {e}")
+        return
+    extra = await pnl_update(chat_id, meta["id"], meta, sigs, session)
+    await maybe_send_future_session_report(message.get_bot(), chat_id, meta, sigs, session)
+    label = "POCKET OPTION" if broker == "pocket_option" else "QUOTEX"
+    await send_summary(message, chat_id, signals.format_summary(meta, sigs, [f"BROKER: {label}", *extra]))
+
+
+async def future_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await guard(update):
+        return
+    hours = int(context.args[0]) if context.args and context.args[0].isdigit() else None
+    await run_future(update.message, update.effective_chat.id, context.application.bot_data["session"], hours)
+
+
+async def checker_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await guard(update):
+        return
+    await run_checker(update.message, update.effective_chat.id, context.application.bot_data["session"])
+
+
+async def show(q, text: str, markup, parse_mode: str | None = None) -> None:
+    try:
+        await q.message.edit_text(text, reply_markup=markup, parse_mode=parse_mode)
+    except Exception:
+        await q.message.reply_text(text, reply_markup=markup, parse_mode=parse_mode)
+
+
+async def generate_from_state(q, session, st: dict, hours: int | None = None, minutes: int | None = None) -> None:
+    pairs = None if st["mode"] == "auto" else sorted(st["sel"])
+    await run_future(q.message, q.message.chat_id, session, hours, st["market"],
+                     status_msg=q.message, pairs=pairs, min_conf=None, minutes=minutes,
+                     min_payout=st.get("minp"), broker=st.get("broker", "quotex"))
+
+
+async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    session = context.application.bot_data["session"]
+    data, chat_id = q.data, q.message.chat_id
+    st = flow.get(chat_id)
+    user = update.effective_user
+    if user is None:
+        await q.answer("Please open this menu from your personal bot chat.", show_alert=True)
+        return
+    accounts.touch(user.id, user.full_name or "", user.username)
+
+    if (data == "adm" or data.startswith("adm:")) and user.id not in accounts.ADMIN_IDS:
+        await q.answer("Admins only", show_alert=True)       # enforced here, not just by hiding the button
+        return
+    if data not in ("home", "noop", "chan", "chdis", "vipchannel") and not accounts.has_access(user.id):
+        await q.answer(f"Subscription required. Contact {accounts.ADMIN_CONTACT}.", show_alert=True)
+        return
+    if data in ("br:pocket_option", "cb:pocket_option"):
+        po_history = await pocket_option_history_progress(session)
+        if not po_history.get("available") or po_history["ready"] < po_history["total"] or not po_history["total"]:
+            await q.answer(pocket_option_coming_soon(po_history), show_alert=True)
+            return
+    if data == "postch":                              # post the active list to the connected channel
+        meta, _ = signals.load_active(chat_id)
+        acct = accounts.get(user.id)
+        if not acct.get("channel_id"):
+            await q.answer("No channel connected. Use /connect.", show_alert=True)
+        elif not (meta or {}).get("text"):
+            await q.answer("Generate a Future Signals list first.", show_alert=True)
+        else:
+            try:
+                await context.bot.send_message(acct["channel_id"], meta["text"])
+                await q.answer(f"Posted to {acct.get('channel_title') or 'channel'} ✅")
+            except Exception as e:
+                await q.answer(f"Couldn't post: {e}"[:190], show_alert=True)
+        return
+
+    if data == "mdone" and st and not st["sel"]:
+        await q.answer("Select at least one pair first", show_alert=True)
+        return
+    if data == "refresh" or data.startswith("sl:"):   # edit in place, no new messages
+        if data.startswith("sl:"):
+            signals.set_active(chat_id, int(data.split(":")[1]))
+        await edit_summary(q, chat_id, session)
+        return
+    await q.answer()
+
+    if data == "noop":
+        return
+    if data != "live":
+        live_wait.discard(chat_id)
+    if data != "chan":
+        connect_wait.discard(chat_id)
+    if not data.startswith("adm:"):
+        admin_wait.pop(chat_id, None)
+    if not data.startswith("pnl:"):
+        pnl_wait.pop(chat_id, None)
+    if st and data != "fmt":
+        st["await_window"] = False
+    if data == "home":
+        await show(q, dash(user), menu_for(user.id), parse_mode="HTML")
+    elif data == "topfalcons":
+        board = top_falcons_text()
+        await refresh_top_falcon_profiles(context.bot, board)
+        await show(q, top_falcons_text(), TOP_FALCONS_MARKUP)
+    elif data == "performance":
+        await performance_view(q, user, session)
+    elif data == "chan":
+        connected = bool(accounts.get(user.id).get("channel_id"))
+        if connected:
+            acct = accounts.get(user.id)
+            text = (f"📣 Connected channel\n{LINE}\n{acct.get('channel_title') or ''} ({acct['channel_id']})\n\n"
+                    "After generating a list, tap 📣 Post to Channel, or use 📡 Future Live Signal.\n"
+                    "To switch channels, forward a post from the new one.")
+        else:
+            text = "📣 Connect a channel\n" + LINE + "\n" + CONNECT_HELP
+        connect_wait.add(chat_id)
+        rows = ([[btn("Disconnect", "chdis", "danger")]] if connected else []) + [[btn("Back", "home", "primary")]]
+        await show(q, text, InlineKeyboardMarkup(rows))
+    elif data == "chdis":
+        accounts.clear_channel(user.id)
+        await show(q, dash(user), menu_for(user.id), parse_mode="HTML")
+    elif data == "pnl":
+        await show(q, pnl.home_text(user.id), PNL_MARKUP)
+    elif data in ("pnl:list", "pnl:refresh"):
+        await pnl_view(q, chat_id, user, session, "list" if data == "pnl:list" else "home")
+    elif data == "pnl:lists":
+        await show(q, pnl.lists_text(user.id), PNL_BACK)
+    elif data == "pnl:set":
+        await show(q, pnl.settings_text(user.id), PNL_SET_MARKUP)
+    elif data in ("pnl:bal", "pnl:stake"):
+        pnl_wait[chat_id] = data.split(":")[1]
+        await show(q, "Send the new start balance in $ (for example 100):" if data == "pnl:bal"
+                   else "Send the new base stake in $ (for example 1):", InlineKeyboardMarkup([[btn("Back", "pnl:set", "primary")]]))
+    elif data == "pnl:reset":
+        await show(q, "Reset the demo account? All checked lists are removed from the ledger and the balance returns to the start balance.",
+                   InlineKeyboardMarkup([[btn("Yes, reset", "pnl:resetok", "danger"), btn("Cancel", "pnl:set", "primary")]]))
+    elif data == "pnl:resetok":
+        pnl.reset(user.id)
+        await show(q, pnl.home_text(user.id), PNL_MARKUP)
+    elif data == "adm":
+        await show(q, admin_text(), admin_markup())
+    elif data in ("adm:maintenance_on", "adm:maintenance_off"):
+        enabled = data == "adm:maintenance_on"
+        accounts.set_maintenance_mode(enabled)
+        state = "ON: regular users are blocked; admins retain access." if enabled else "OFF: user access is restored."
+        await show(q, f"🧰 Maintenance mode {state}\n\n{admin_text()}", admin_markup())
+    elif data == "adm:subs":
+        await refresh_subscriber_profiles(context.bot)
+        await show(q, subs_text(), ADMIN_BACK)
+    elif data == "adm:users":
+        await show(q, users_text(), ADMIN_BACK)
+    elif data in ("adm:grant", "adm:revoke"):
+        kind = data.split(":")[1]
+        admin_wait[chat_id] = kind
+        await show(q, ("➕ GRANT ACCESS TO MULTIPLE MEMBERS\n" + LINE + "\nSend IDs separated by commas, spaces, or new lines, then the duration as the final value.\n\n"
+                       "Example: 123456789, 987654321 30\nOr: 123456789\n987654321\nlifetime") if kind == "grant"
+                   else ("➖ REVOKE ACCESS\n" + LINE + "\nSend the USER_ID to revoke."), ADMIN_BACK)
+    elif data == "adm:diag":
+        await run_diag(q.message, session)
+    elif data == "adm:feed":
+        await run_feed_status(q.message, session)
+    elif data == "adm:feedrefresh":
+        await run_feed_status(q.message, session, refresh=True)
+    elif data == "adm:pofetch":
+        await build_pocket_option_store(q.message, session)
+    elif data == "adm:qfetch":
+        await build_quotex_store(q.message, session)
+    elif data == "vipchannel":
+        await show(q, "⭐ FALCON EYE VIP CHANNEL\n" + LINE + "\nJoin the official VIP channel:",
+                   InlineKeyboardMarkup([[InlineKeyboardButton("⭐ Join VIP Channel", url="https://t.me/+apsmxoVwa0BiNTNk")],
+                                         [btn("Back to Home", "home", "danger")]]))
+    elif data == "adm:bt":
+        await run_backtest(q.message, session)
+    elif data == "adm:vip":
+        accounts.set_require_vip(not accounts.require_vip())
+        await show(q, admin_text(), admin_markup())
+    elif data == "live":
+        acct = accounts.get(user.id)
+        running = live.active_sessions(user.id)
+        if not acct.get("channel_id"):
+            connect_wait.add(chat_id)
+            await show(q, "📡 FUTURE LIVE SIGNAL\n" + LINE + "\nConnect a channel first:\n" + CONNECT_HELP, BACK_HOME)
+        elif running:
+            n = sum(live.pending_count(x["id"]) for x in running)
+            await show(q, f"📡 A live session is already running ({n} signals pending).\n"
+                          "Stop it before starting another.",
+                       InlineKeyboardMarkup([[btn("⏹ Stop Live", f"livestop:{running[0]['id']}", "danger")],
+                                             [btn("Back", "home", "primary")]]))
+        else:
+            live_wait.add(chat_id)
+            await show(q, "📡 FUTURE LIVE SIGNAL\n" + LINE + f"\n📣 Channel: {acct.get('channel_title') or acct['channel_id']}\n\n"
+                       "Paste your signal list, one per line:\n22:30 TON/USD OTC PUT\n22:33 USD/NGN OTC CALL\n\n"
+                       f"Each signal is posted to your channel {live.LEAD_SECONDS}s before its entry time.\n"
+                       "After pasting, choose Chart image mode or Text only mode.", BACK_HOME)
+    elif data == "livecancel":
+        live_preview.pop(chat_id, None)
+        await show(q, dash(user), menu_for(user.id), parse_mode="HTML")
+    elif data.startswith("livemode:"):
+        mode = data.split(":", 1)[1]
+        pv = live_preview.get(chat_id)
+        if mode not in ("chart", "text") or not pv:
+            await show(q, "Paste a signal list first to choose its message mode.", BACK_HOME)
+        else:
+            pv["message_mode"] = mode
+            channel = accounts.get(user.id).get("channel_title") or "your channel"
+            preview, n_ok = live_preview_text(pv["sigs"], channel)
+            mode_label = "Chart image" if mode == "chart" else "Text only"
+            rows = ([[btn(f"▶️ Start Live ({n_ok})", "livego", "success")]] if n_ok else []) + [
+                [btn("Chart image", "livemode:chart", "primary"), btn("Text only", "livemode:text", "primary")],
+                [btn("Cancel", "livecancel", "danger")],
+            ]
+            await show(q, f"{preview}\n\n✉️ Message mode: {mode_label}", InlineKeyboardMarkup(rows))
+    elif data == "livego":
+        pv, acct = live_preview.get(chat_id), accounts.get(user.id)
+        sigs = pv["sigs"] if pv else None
+        now = signals.now_feed()
+        ok = [x for x in (sigs or []) if live.classify_entry(x.entry, now) == "ok"]
+        if not ok or not acct.get("channel_id"):
+            await show(q, "Nothing to start. Paste a list with upcoming times.", BACK_HOME)
+        else:
+            if pv.get("message_mode") not in ("chart", "text"):
+                await show(q, "Choose Chart image mode or Text only mode before starting.",
+                           InlineKeyboardMarkup([[btn("Chart image", "livemode:chart", "primary"),
+                                                  btn("Text only", "livemode:text", "primary")],
+                                                [btn("Cancel", "livecancel", "danger")]]))
+                return
+            session_meta = dict(pv["meta"])
+            session_meta["message_mode"] = pv["message_mode"]
+            live_preview.pop(chat_id, None)
+            sid = live.create_session(user.id, acct["channel_id"], acct.get("channel_title") or "", ok, session_meta)
+            for idx in range(len(ok)):
+                schedule_live(context.application, sid, idx)
+            if live.SESSION_START_STICKER:
+                try:
+                    await context.bot.send_sticker(acct["channel_id"], live.SESSION_START_STICKER)
+                except Exception:
+                    log.exception("live session start sticker failed for session %s", sid)
+            first = signals.feed_to_display(datetime.fromisoformat(live.item(sid, 0)["post_at"]))
+            await show(q, f"📡 LIVE STARTED\n{LINE}\n{len(ok)} signals scheduled for {acct.get('channel_title') or 'your channel'}.\n"
+                          f"First post at {first.strftime('%H:%M:%S')} {signals.tz_label()}.\n"
+                          "Each signal's result and a final session report are posted automatically.",
+                       InlineKeyboardMarkup([[btn("⏹ Stop Live", f"livestop:{sid}", "danger")],
+                                             [btn("Back to Home", "home", "primary")]]))
+    elif data.startswith("livestop:"):
+        sid = int(data.split(":")[1])
+        sess = live.get(sid)
+        if not sess or (sess["user_id"] != user.id and user.id not in accounts.ADMIN_IDS):
+            await show(q, "Session not found.", BACK_HOME)
+        else:
+            names = [f"live:{sid}:{i}" for i, it in enumerate(sess["items"]) if it["status"] == "pending"]
+            n = len(live.cancel(sid))
+            for name in names:
+                for job in context.application.job_queue.get_jobs_by_name(name):
+                    job.schedule_removal()
+            await show(q, f"⏹ Live stopped. {n} pending signals cancelled.\n"
+                          "Results for signals already posted will still be sent, followed by the session report.", BACK_HOME)
+            await finish_check(context.bot, sid)
+    elif data == "future":
+        await show(q, GEN_HEADER + "👉 Step 1: Select Broker:", STEP1_MARKUP)
+    elif data == "checker":                           # from a signal list: summary as a NEW message
+        await run_checker(q.message, chat_id, session)
+    elif data == "checker:paste":
+        independent_paste.add(chat_id)
+        checker_choice.pop(chat_id, None)
+        awaiting_paste.discard(chat_id)
+        await show(q, "📋 PASTE A SEPARATE LIST\n" + LINE + "\nChoose the broker for this list:",
+                   InlineKeyboardMarkup([
+                       [btn("🔵 Quotex", "cb:quotex", "primary"),
+                        btn("🟣 Pocket Option", "cb:pocket_option", "success")],
+                       [btn("Cancel", "checker", "danger")],
+                   ]))
+    elif data.startswith("cb:"):
+        broker = data.split(":", 1)[1]
+        if broker not in ("quotex", "pocket_option"):
+            await q.answer("Unknown broker", show_alert=True)
+        elif signals.load_active(chat_id)[1] and chat_id not in independent_paste:
+            await run_checker_for_broker(q.message, chat_id, session, broker)
+        else:
+            checker_choice[chat_id] = broker
+            awaiting_paste.add(chat_id)
+            purpose = "This list will be checked and saved separately; your current active list and results stay unchanged.\n\n" \
+                if chat_id in independent_paste else ""
+            change_data = "checker:paste" if chat_id in independent_paste else "checker"
+            await show(q, f"Broker: {'POCKET OPTION' if broker == 'pocket_option' else 'QUOTEX'}\n{purpose}"
+                       "Paste signals, one per line:\n14:05 EURUSD_otc CALL",
+                       InlineKeyboardMarkup([[btn("Change Broker", change_data, "primary")]]))
+    elif data.startswith("br:"):
+        broker = data.split(":", 1)[1]
+        if broker not in ("quotex", "pocket_option"):
+            await q.answer("Unknown broker", show_alert=True)
+            return
+        flow[chat_id] = {"broker": broker}
+        await show(q, GEN_HEADER + f"BROKER: {'POCKET OPTION' if broker == 'pocket_option' else 'QUOTEX'}\n"
+                   "👉 Step 2: Select minimum payout:", STEP_PAYOUT_MARKUP)
+    elif data.startswith("pay:"):
+        try:
+            minp = float(data.split(":", 1)[1])
+        except ValueError:
+            await q.answer("Invalid payout filter", show_alert=True)
+            return
+        if minp not in (70, 75, 80, 90) or not st or st.get("broker") not in ("quotex", "pocket_option"):
+            await q.answer("Select a broker and a valid payout filter first.", show_alert=True)
+            return
+        st["minp"] = minp
+        broker = st["broker"]
+        await show(q, GEN_HEADER + f"BROKER: {'POCKET OPTION' if broker == 'pocket_option' else 'QUOTEX'}\n"
+                   f"PAYOUT FILTER: >= {minp:.0f}% · applies to OTC and Real pairs\n"
+                   "👉 Step 3: Select Market Type:", STEP_MARKET_MARKUP)
+    elif data == "payoutback":
+        broker = (st or {}).get("broker")
+        if broker not in ("quotex", "pocket_option"):
+            await show(q, GEN_HEADER + "👉 Step 1: Select Broker:", STEP1_MARKUP)
+        else:
+            await show(q, GEN_HEADER + f"BROKER: {'POCKET OPTION' if broker == 'pocket_option' else 'QUOTEX'}\n"
+                       "👉 Step 2: Select minimum payout:", STEP_PAYOUT_MARKUP)
+    elif data == "brokerback":
+        flow.pop(chat_id, None)
+        await show(q, GEN_HEADER + "👉 Step 1: Select Broker:", STEP1_MARKUP)
+    elif data == "saved":
+        items = signals.list_saved(chat_id)
+        rows = [[btn(signals.list_label(l), f"sl:{l['id']}", "primary")] for l in items]
+        rows.append([btn("Back", "refresh", "danger")])
+        await show(q, "▬▬ SAVED LISTS ▬▬\n" + LINE + "\n👉 Tap a list to open it:" if items
+                   else "No saved lists yet.", InlineKeyboardMarkup(rows))
+
+    elif data.startswith("fm:") or data.startswith("fp:"):   # market chosen (fp = with a payout filter override)
+        parts = data.split(":")
+        market = parts[1]
+        minp = float(parts[2]) if data.startswith("fp:") else (st or {}).get("minp", MIN_PAYOUT)
+        if market not in MARKET_NAME:
+            await q.answer("Unknown market type", show_alert=True)
+            return
+        broker = (st or {}).get("broker", "quotex")
+        await q.answer("Loading pairs…")
+        await show(q, f"Loading {broker.replace('_', ' ').title()} {MARKET_NAME[market]} pairs…", STEP_MARKET_MARKUP)
+        try:
+            open_m = await markets(session, broker)
+        except Exception as e:
+            log.warning("market list failed for %s: %s", broker, e)
+            await show(q, GEN_HEADER + f"Couldn't load {broker.replace('_', ' ').title()} markets. Please try again.", STEP_MARKET_MARKUP)
+            return
+        elig = signals.eligible_pairs(open_m, market, minp)
+        flow[chat_id] = st = {"broker": broker, "market": market, "mode": "auto", "page": 0, "sel": set(), "minp": minp,
+                              "elig": [m["symbol"] for m in elig],
+                              "pay": {m["symbol"]: signals._payout(m) for m in elig}}
+        if elig:
+            await show(q, step2_text(st), STEP2_MARKUP)
+        else:
+            rows = [[btn("Change Payout Filter", "payoutback", "primary")],
+                    [btn("Back", "future", "danger")]]
+            await show(q, GEN_HEADER + signals.no_pairs_message(open_m, market, minp), InlineKeyboardMarkup(rows))
+    elif st is None:                                  # state lost (e.g. bot restarted)
+        await show(q, GEN_HEADER + "Session expired.\n👉 Step 1: Select Broker:", STEP1_MARKUP)
+    elif data == "fa":                                # Auto -> time window, scan all filter rates
+        st["mode"] = "auto"
+        if ASK_TIME_WINDOW:
+            await show(q, step4_text(st), step4_markup(st))
+        else:
+            await generate_from_state(q, session, st, hours=signals.FUTURE_HOURS)
+    elif data == "fman":                              # Manual -> picker
+        st["mode"] = "manual"
+        await show(q, manual_text(st), manual_markup(st))
+    elif data.startswith("pg:"):
+        st["page"] = int(data.split(":")[1])
+        await show(q, manual_text(st), manual_markup(st))
+    elif data.startswith("mp:"):
+        sym = st["elig"][int(data.split(":")[1])]
+        st["sel"] ^= {sym}
+        await show(q, manual_text(st), manual_markup(st))
+    elif data == "msa":
+        st["sel"] = set(st["elig"])
+        await show(q, manual_text(st), manual_markup(st))
+    elif data == "mcl":
+        st["sel"] = set()
+        await show(q, manual_text(st), manual_markup(st))
+    elif data == "mdone":
+        if ASK_TIME_WINDOW:
+            await show(q, step4_text(st), step4_markup(st))
+        else:
+            await generate_from_state(q, session, st, hours=signals.FUTURE_HOURS)
+    elif data in ("fsp", "fs3"):
+        if st["mode"] == "manual":
+            await show(q, manual_text(st), manual_markup(st))
+        else:
+            await show(q, step2_text(st), STEP2_MARKUP)
+    elif data.startswith("fc:"):                      # confidence chosen
+        st.pop("conf", None)                            # legacy button: filters are automatic now
+        if ASK_TIME_WINDOW:
+            await show(q, step4_text(st), step4_markup(st))
+        else:
+            await generate_from_state(q, session, st, hours=signals.FUTURE_HOURS)
+    elif data == "fmt":                               # manual start-end
+        st["await_window"] = True
+        await show(q, manual_time_text(st),
+                   InlineKeyboardMarkup([[btn("Back", "fsp", "danger")]]))
+    elif data.startswith("fh:"):                      # next N minutes -> generate
+        await generate_from_state(q, session, st, minutes=int(data.split(":")[1]))
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Manual time window input, or any pasted signal list (checked against real candles)."""
+    session = context.application.bot_data["session"]
+    chat_id = update.effective_chat.id
+    if not accounts.has_access(update.effective_user.id):
+        return                                       # stay quiet on ordinary messages from non-subscribers
+    text_in = (update.message.text or "").strip()
+    if chat_id in connect_wait:
+        fid = forwarded_chat_id(update.message)
+        target = str(fid) if fid is not None else text_in
+        if not target:
+            await update.message.reply_text("I couldn't read a channel from that. Forward a post FROM your channel, "
+                                            "or send its ID or @username.")
+            return
+        ok, msg = await try_connect(context.bot, update.effective_user.id, target)
+        if ok:
+            connect_wait.discard(chat_id)
+        await update.message.reply_text(msg, reply_markup=menu_for(update.effective_user.id) if ok else None)
+        return
+    if chat_id in pnl_wait:
+        try:
+            val = float(text_in.replace("$", "").replace(",", "").strip())
+        except ValueError:
+            val = None
+        uid = update.effective_user.id
+        ok, why = pnl.apply_setting(uid, pnl_wait[chat_id], val)
+        if ok:
+            pnl_wait.pop(chat_id, None)
+            await update.message.reply_text(pnl.home_text(uid), reply_markup=PNL_MARKUP)
+        else:
+            await update.message.reply_text("❌ " + why)
+        return
+    if chat_id in admin_wait and update.effective_user.id in accounts.ADMIN_IDS:
+        kind, parts = admin_wait[chat_id], text_in.split()
+        if kind == "grant":
+            parsed = parse_grant_request(text_in)
+            if parsed:
+                uids, days = parsed
+                count = accounts.grant_many(uids, days)
+                admin_wait.pop(chat_id, None)
+                await update.message.reply_text(
+                    f"✅ Access granted to {count} member(s) for {'lifetime' if days is None else f'{days} days'}.\n"
+                    "Existing unexpired days were retained and extended.", reply_markup=admin_markup())
+            else:
+                await update.message.reply_text("Couldn't read that. Send IDs separated by commas/spaces/new lines, followed by days or lifetime. Days: 1–3650.")
+        elif kind == "revoke" and len(parts) == 1 and parts[0].lstrip("-").isdigit():
+            ok = accounts.revoke(int(parts[0]))
+            admin_wait.pop(chat_id, None)
+            await update.message.reply_text("Revoked." if ok else "That user had no plan.", reply_markup=admin_markup())
+        elif kind != "grant":
+            await update.message.reply_text("Couldn't read that. " + ("Send: USER_ID lifetime  or  USER_ID 30" if kind == "grant" else "Send the numeric USER_ID."))
+        return
+    if chat_id in live_wait:
+        acct = accounts.get(update.effective_user.id)
+        known, payouts = await signals.known_symbols(session, "quotex")
+        sigs = signals.parse_pasted(text_in, known, payouts, live=True, broker="quotex")
+        if not sigs:
+            await update.message.reply_text("I couldn't find signals in that. One per line, e.g.\n22:30 TON/USD OTC PUT")
+            return
+        live_wait.discard(chat_id)
+        live_preview[chat_id] = {"sigs": sigs, "meta": live.parse_header_meta(text_in), "message_mode": None}
+        text, _ = live_preview_text(sigs, acct.get("channel_title") or str(acct.get("channel_id")))
+        rows = [[btn("🖼 Chart image mode", "livemode:chart", "primary"),
+                 btn("📝 Text only mode", "livemode:text", "primary")],
+                [btn("Cancel", "livecancel", "danger")]]
+        await update.message.reply_text(f"{text}\n\nChoose how this session's signal and result messages should be sent:",
+                                        reply_markup=InlineKeyboardMarkup(rows))
+        return
+    st = flow.get(chat_id)
+    if st and st.get("await_window"):
+        win, note = signals.parse_window(text_in)
+        if win is None:
+            await update.message.reply_text(f"❌ {note}")
+            return
+        st["await_window"] = False
+        if note:
+            await update.message.reply_text(f"ℹ️ {note}")
+        pairs = None if st["mode"] == "auto" else sorted(st["sel"])
+        await run_future(update.message, chat_id, session, None, st["market"], pairs=pairs,
+                         min_conf=None, window=win, min_payout=st.get("minp"),
+                         broker=st.get("broker", "quotex"))
+        return
+    if chat_id in awaiting_paste and chat_id not in checker_choice:
+        await update.message.reply_text("Choose the broker first using /checker.")
+        return
+    checker_broker = checker_choice.get(chat_id, "quotex")
+    if checker_broker == "pocket_option":
+        po_history = await pocket_option_history_progress(session)
+        if not po_history.get("available") or po_history["ready"] < po_history["total"] or not po_history["total"]:
+            checker_choice.pop(chat_id, None)
+            awaiting_paste.discard(chat_id)
+            independent_paste.discard(chat_id)
+            await update.message.reply_text(pocket_option_coming_soon(po_history))
+            return
+    preserve_active = chat_id in independent_paste and bool(signals.load_active(chat_id)[1])
+    try:
+        known, payouts = await signals.known_symbols(session, checker_broker)
+        sigs = signals.parse_pasted(update.message.text or "", known, payouts, broker=checker_broker)
+        if not sigs:
+            if chat_id in awaiting_paste:
+                await update.message.reply_text(
+                    "I couldn't find signals in that. Use one per line, e.g.\n14:05 EURUSD_otc CALL")
+            return
+        await signals.check_signals(session, sigs, broker=checker_broker)
+    except Exception as e:
+        await update.message.reply_text(f"Check failed: {e}")
+        return
+    awaiting_paste.discard(chat_id)
+    checker_choice.pop(chat_id, None)
+    entries = sorted(datetime.fromisoformat(x.entry) for x in sigs)
+    meta = {"window": [entries[0].isoformat(), (entries[-1] + timedelta(minutes=1)).isoformat()]}
+    imported_meta = dict(meta, origin="pasted_external",
+                         list_uid=f"external-{chat_id}-{uuid.uuid4().hex}")
+    lid = signals.save_list(chat_id, sigs, imported_meta, activate=not preserve_active)
+    extra = await pnl_update(update.effective_user.id, lid, imported_meta, sigs, session)
+    label = "POCKET OPTION" if sigs[0].broker == "pocket_option" else "QUOTEX"
+    await send_summary(update.message, chat_id,
+                       signals.format_summary(imported_meta, sigs, [f"BROKER: {label}", *extra]),
+                       controls=not preserve_active)
+    independent_paste.discard(chat_id)
+
+
+# ---------- Lifecycle ----------
+async def post_init(app: Application) -> None:
+    app.bot_data["session"] = aiohttp.ClientSession()
+    if app.job_queue:
+        app.job_queue.run_daily(update_candle_history, time=datetime.strptime("00:05", "%H:%M").time(),
+                                name="daily-candle-history", job_kwargs={"max_instances": 2})
+    # Keep startup responsive: candle history is loaded lazily for requested pairs
+    # and cached by signals.load_history. The scheduled daily refresh still builds
+    # the broader local store after the bot is online.
+    asyncio.create_task(warm_market_caches(app.bot_data["session"]), name="market-cache-warmup")
+    for sid, idx in live.pending_items():          # survive restarts
+        schedule_live(app, sid, idx)
+    for sid, idx in live.unresolved_items():       # posted before the restart, result still owed
+        schedule_result(app, sid, idx)
+    for sess in live.active_sessions():
+        await finish_check(app.bot, sess["id"])
+
+
+async def warm_market_caches(session) -> None:
+    results = await asyncio.gather(markets(session, "quotex"), markets(session, "pocket_option"),
+                                   return_exceptions=True)
+    for broker, result in zip(("quotex", "pocket_option"), results):
+        if isinstance(result, Exception):
+            log.warning("Startup market cache failed for %s: %s", broker, result)
+
+
+async def update_candle_history(context) -> None:
+    if history_update_lock.locked():
+        log.info("Candle history update already running; skipping overlapping run")
+        return
+    async with history_update_lock:
+        await _update_candle_history(context)
+
+
+async def _update_candle_history(context) -> None:
+    app = context if isinstance(context, Application) else context.application
+    session = app.bot_data["session"]
+    semaphore = asyncio.Semaphore(feed.MAX_PARALLEL)
+    async def update_broker(broker: str, data_dir: str) -> None:
+        try:
+            markets_now = await feed.get_all_markets(session, broker)
+        except Exception as e:
+            log.warning("Daily %s history update couldn't load markets: %s", broker, e)
+            return
+        pairs = sorted(markets_now)
+        log.info("Updating %s candle history for %s pairs", broker, len(pairs))
+
+        async def update_pair(pair: str) -> None:
+            async with semaphore:
+                try:
+                    candles = await signals.load_history(session, pair, backtest.MAX_HISTORY_DAYS, broker,
+                                                         full_refresh=True)
+                    if candles is not None and not candles.empty:
+                        count = await asyncio.to_thread(backtest.save_store, pair, candles, data_dir)
+                        log.info("Updated %s candle history for %s (%s candles)", broker, pair, count)
+                except Exception as e:
+                    log.warning("%s candle history update failed for %s: %s", broker, pair, e)
+
+        await asyncio.gather(*(update_pair(pair) for pair in pairs))
+
+    await asyncio.gather(update_broker("quotex", backtest.DATA_DIR),
+                         update_broker("pocket_option", backtest.PO_DATA_DIR))
+
+
+async def post_shutdown(app: Application) -> None:
+    await app.bot_data["session"].close()
+
+
+def main() -> None:
+    if not BOT_TOKEN:
+        raise SystemExit("Set BOT_TOKEN in your .env file (get it from @BotFather).")
+    if os.getenv("RAILWAY_ENVIRONMENT_NAME") and not (
+            os.getenv("BOT_DATA_DIR") or os.getenv("RAILWAY_VOLUME_MOUNT_PATH")):
+        log.warning("Railway volume not detected; bot state will be stored on ephemeral disk and may be lost on redeploy")
+    else:
+        log.info("Bot state directory: %s", storage.DATA_ROOT)
+    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).post_init(post_init).post_shutdown(post_shutdown).build()
+    app.add_handler(TypeHandler(Update, maintenance_gate), group=-1)
+    for name, fn in [("start", start), ("markets", markets_cmd), ("watch", watch),
+                     ("unwatch", unwatch), ("watchall", watchall), ("unwatchall", unwatchall),
+                     ("list", list_cmd), ("check", check), ("raw", raw), ("help", help_cmd),
+                     ("grant", grant_cmd), ("revoke", revoke_cmd), ("subs", subs_cmd),
+                     ("connect", connect_cmd), ("disconnect", disconnect_cmd), ("backtest", backtest_cmd), ("diag", diag_cmd)]:
+        app.add_handler(CommandHandler(name, fn))
+    app.add_handler(CommandHandler("future", future_cmd))
+    app.add_handler(CommandHandler("checker", checker_cmd))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
+    # First scan ~3s after the next minute boundary, then every 60s
+    first = 60 - (time.time() % 60) + 3
+    app.job_queue.run_repeating(scan, interval=60, first=first)
+    log.info("Bot started")
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()

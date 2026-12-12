@@ -1,0 +1,1286 @@
+"""Future-signal generation and signal checking (no Telegram code here).
+
+Future Signals use an expanding chronological replay of time-of-day patterns. A
+slot is eligible only after prior unseen trades pass the sample and positive-EV
+filters using payout, entry timing, spacing and recovery rules.
+"""
+
+import asyncio
+import html
+import io
+import json
+import logging
+import os
+import re
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+
+import pandas as pd
+
+import feed
+import storage
+
+log = logging.getLogger("signals")
+
+FEED_UTC = float(os.getenv("FEED_UTC_OFFSET", "6"))
+DISPLAY_UTC = float(os.getenv("DISPLAY_UTC_OFFSET", "6"))   # the clock you see on your platform
+HISTORY_DAYS = int(os.getenv("HISTORY_DAYS", "7"))
+FUTURE_HOURS = int(os.getenv("FUTURE_HOURS", "2"))
+AUTO_MAX_PAIRS = int(os.getenv("AUTO_MAX_PAIRS", "60"))
+MAX_LIST = int(os.getenv("MAX_LIST", "30"))
+MIN_PAYOUT = float(os.getenv("MIN_PAYOUT", "75"))
+MIN_RATE = float(os.getenv("PATTERN_MIN_RATE", "0.70"))     # default historical pattern filter
+PATTERN_FILTER_RATES = tuple(sorted({float(x.strip()) / 100 for x in
+                                     os.getenv("PATTERN_FILTER_RATES", "70,75,80,85").split(",")
+                                     if x.strip()})) or (MIN_RATE,)
+DEFAULT_PAYOUT = float(os.getenv("DEFAULT_PAYOUT", "85"))
+MAX_WINDOW_MIN = int(os.getenv("MAX_WINDOW_MIN", "240"))
+LEAD_MIN = int(os.getenv("SIGNAL_LEAD_MINUTES", "5"))     # first entry starts this far ahead
+MIN_GAP_MIN = int(os.getenv("MIN_GAP_MINUTES", "3"))      # min spacing between listed entries
+BOT_NAME = os.getenv("BOT_NAME", "Signal Bot")
+MIN_HISTORY_DAYS = int(os.getenv("MIN_HISTORY_DAYS", "5"))        # trading days of history needed per pair
+PATTERN_MIN_OBS = int(os.getenv("PATTERN_MIN_OBS", "20"))
+MIN_OOS_TRADES = int(os.getenv("MIN_OOS_TRADES", "10"))
+SHOW_STATS = os.getenv("SHOW_STATS", "false").lower() == "true"   # held-out / checker statistics are hidden unless true
+LINE = "━━━━━━━━━━━━━━━━━━━━"
+SETTLE_SECONDS = int(os.getenv("SETTLE_SECONDS", "10"))
+CANDLE_TIME_IS_OPEN = os.getenv("CANDLE_TIME_IS_OPEN", "true").lower() == "true"
+MAX_FETCH = int(os.getenv("MAX_FETCH", "1000"))
+MAX_HISTORY_DAYS = int(os.getenv("MAX_HISTORY_DAYS", "90"))
+CACHE_TTL = 3 * 3600
+DB_FILE = storage.file_path("SIGNALS_DB", "signals_db.json")
+LEARNING_DB_FILE = storage.file_path("LEARNING_DB", "learning_db.json")
+
+MARKET_LABEL = {"otc": "OTC", "real": "Real", "both": "OTC + Real"}
+_hist_cache: dict[str, tuple[float, pd.DataFrame]] = {}
+_mk_cache = {"t": 0.0, "known": {}, "payout": {}, "names": {}}
+
+
+# ---------- time helpers (signals are stored in FEED tz, shown in DISPLAY tz) ----------
+def now_feed() -> datetime:
+    return datetime.utcnow() + timedelta(hours=FEED_UTC)
+
+
+def feed_to_display(dt: datetime) -> datetime:
+    return dt + timedelta(hours=DISPLAY_UTC - FEED_UTC)
+
+
+def display_to_feed(dt: datetime) -> datetime:
+    return dt - timedelta(hours=DISPLAY_UTC - FEED_UTC)
+
+
+def tz_label() -> str:
+    return os.getenv("DISPLAY_TZ_NAME") or f"UTC{DISPLAY_UTC:+g}"
+
+
+def now_display_str() -> str:
+    return feed_to_display(now_feed()).strftime("%H:%M")
+
+
+@dataclass
+class Signal:
+    pair: str
+    entry: str          # ISO time, FEED tz, entry candle open
+    side: str           # CALL / PUT
+    hits: int = 0
+    days: int = 0
+    payout: float = DEFAULT_PAYOUT
+    result: str = "PENDING"   # WIN LOSS TIE PENDING NO DATA
+    name: str = ""            # display name, e.g. "EUR/AUD (OTC)"
+    broker: str = "quotex"
+    model_score: float = 0.0
+    ta_votes: int = 0
+    learner_n: int = 0
+    learner_rate: float = 0.0
+    oos_ev: float = 0.0
+    oos_se: float = 0.0
+    oos_n: int = 0
+    strategy: str = "time"
+    filter_rate: float = 0.0
+
+
+# ---------- history + patterns ----------
+async def load_history(session, pair: str, days: int | None = None, broker: str = "quotex",
+                       full_refresh: bool = False) -> pd.DataFrame | None:
+    days = days or HISTORY_DAYS
+    c = _hist_cache.get((broker, pair, days))
+    if not full_refresh and c and time.time() - c[0] < CACHE_TTL:
+        return c[1]
+    import backtest
+    local_dir = backtest.PO_DATA_DIR if broker == "pocket_option" else backtest.DATA_DIR
+    try:
+        df = backtest.load_store(pair, local_dir)
+    except (OSError, ValueError, KeyError):
+        log.exception("couldn't read local candle history for %s (%s)", pair, broker)
+        df = None
+    local_days = history_days(df)
+    # Reuse an adequate local store and fetch only recent candles. Backfill with /export
+    # only when there is no usable store or it has not yet reached the pattern minimum.
+    needs_backfill = df is None or df.empty or local_days < MIN_HISTORY_DAYS
+    if not full_refresh and not needs_backfill:
+        try:
+            payload = await feed.api_get(session, "/candles", timeout=20, broker=broker,
+                                         pair=pair, count=1000)
+            recent = feed.parse_candles(payload, broker)
+            if recent is not None and not recent.empty:
+                df = pd.concat([df, recent])
+                df = df[~df.index.duplicated(keep="last")].sort_index()
+        except Exception as e:
+            log.warning("recent candle refresh failed for %s (%s); using local history: %s", pair, broker, e)
+        backtest.save_store(pair, df, local_dir)
+        _hist_cache[(broker, pair, days)] = (time.time(), df)
+        return df
+    df = None
+    try:
+        text = await feed.api_get_text(session, "/export", timeout=30, broker=broker, pair=pair,
+                                       days=days, quantity="all", format="csv")
+        df = feed.normalize_df(pd.read_csv(io.StringIO(text)), broker)
+    except Exception as e:
+        log.warning("export failed for %s (%s); falling back to /candles", pair, e)
+    if df is None:
+        count = min(days * 1440, 50000)
+        payload = await feed.api_get(session, "/candles", timeout=60, broker=broker, pair=pair, count=count)
+        df = feed.parse_candles(payload, broker)
+    if df is not None:
+        try:
+            stored = backtest.load_store(pair, local_dir)
+            if stored is not None and not stored.empty:
+                df = pd.concat([stored, df])
+                df = df[~df.index.duplicated(keep="last")].sort_index()
+        except (OSError, ValueError, KeyError):
+            log.exception("couldn't merge local candle history for %s (%s)", pair, broker)
+        try:
+            backtest.save_store(pair, df, local_dir)
+        except (OSError, ValueError, KeyError):
+            log.exception("couldn't persist expanded candle history for %s (%s)", pair, broker)
+    if df is not None:
+        _hist_cache[(broker, pair, days)] = (time.time(), df)
+    return df
+
+
+def history_days(df: pd.DataFrame | None) -> int:
+    """Number of distinct trading days that have (non-doji) candles."""
+    if df is None or df.empty:
+        return 0
+    return int(df[df["dir"] != 0].index.normalize().nunique())
+
+
+def find_patterns(df: pd.DataFrame | None, min_rate: float = MIN_RATE):
+    """-> ({minute_of_day: (side, hits, days)}, (oos_wins, oos_total))"""
+    if df is None or df.empty:
+        return {}, (0, 0)
+    d = df[df["dir"] != 0].copy()
+    if d.empty:
+        return {}, (0, 0)
+    d["date"] = d.index.normalize()
+    d["mod"] = d.index.hour * 60 + d.index.minute
+    dates = sorted(d["date"].unique())
+    if len(dates) < MIN_HISTORY_DAYS:
+        return {}, (0, 0)
+    n_test = 2 if len(dates) >= 7 else 1
+    train_dates, test_dates = dates[:-n_test], dates[-n_test:]
+
+    tr = d[d["date"].isin(train_dates)]
+    g = tr.groupby("mod")["dir"].agg(n="count", up=lambda s: int((s == 1).sum()))
+    min_obs = max(3, min(PATTERN_MIN_OBS, (len(train_dates) + 1) // 2))
+    g = g[g["n"] >= min_obs]
+    cands = {}
+    for m, row in g.iterrows():
+        rate_up = row["up"] / row["n"]
+        if rate_up + 1e-9 >= min_rate:
+            cands[int(m)] = "CALL"
+        elif rate_up - 1e-9 <= 1 - min_rate:
+            cands[int(m)] = "PUT"
+    if not cands:
+        return {}, (0, 0)
+
+    te = d[d["date"].isin(test_dates)]
+    side = te["mod"].map(cands)
+    mask = side.notna()
+    wins = int((((side == "CALL") & (te["dir"] == 1)) | ((side == "PUT") & (te["dir"] == -1))).sum())
+    oos = (wins, int(mask.sum()))
+
+    a = d[d["mod"].isin(list(cands))]
+    grp = a.groupby("mod")["dir"].agg(n="count", up=lambda s: int((s == 1).sum()))
+    detail = {}
+    for m, r in grp.iterrows():
+        s = cands[int(m)]
+        detail[int(m)] = (s, int(r["up"]) if s == "CALL" else int(r["n"] - r["up"]), int(r["n"]))
+    return detail, oos
+
+
+def _strategy_entry_signals(df: pd.DataFrame, strategy: str) -> pd.Series:
+    """Return causal strategy directions indexed by their next-candle entry time."""
+    import backtest
+    raw = backtest.sig_trend(df) if strategy == "trend" else backtest.sig_meanrev(df)
+    if CANDLE_TIME_IS_OPEN:
+        entry_signals = raw.shift(1).fillna(0).astype(int)
+        contiguous = df.index.to_series().diff().dt.total_seconds().eq(60)
+        entry_signals.loc[~contiguous] = 0
+    else:
+        entry_signals = raw.astype(int)
+    return entry_signals
+
+
+def _pattern_matrix(df: pd.DataFrame, strategy: str) -> pd.DataFrame:
+    if strategy == "time":
+        events = df.loc[df["dir"] != 0, ["dir"]].copy()
+    else:
+        events = _strategy_entry_signals(df, strategy).rename("dir").to_frame()
+        events = events.loc[events["dir"] != 0]
+    events["date"] = events.index.normalize()
+    events["mod"] = events.index.hour * 60 + events.index.minute
+    matrix = events.pivot_table(index="date", columns="mod", values="dir", aggfunc="first")
+    if strategy != "time":
+        all_dates = pd.Index(df.index.normalize().unique()).sort_values()
+        matrix = matrix.reindex(all_dates)
+    return matrix
+
+
+def _minimum_pattern_observations(days: int, strategy: str) -> int:
+    # Indicator events happen less often than candle colors, so use a lower
+    # per-slot occurrence floor while retaining at least three observations.
+    divisor = 4 if strategy != "time" else 2
+    return max(3, min(PATTERN_MIN_OBS, (days + 1) // divisor))
+
+
+def future_pattern_sides(df: pd.DataFrame | None, min_rate: float = MIN_RATE,
+                         strategy: str = "time", matrix: pd.DataFrame | None = None) -> dict[int, str]:
+    """Fit a time-slot, trend, or mean-reversion direction model on past data."""
+    if df is None or df.empty:
+        return {}
+    matrix = matrix if matrix is not None else _pattern_matrix(df, strategy)
+    days = len(matrix)
+    if days < MIN_HISTORY_DAYS:
+        return {}
+    counts = matrix.notna().sum()
+    ups = matrix.eq(1).sum()
+    min_obs = _minimum_pattern_observations(days, strategy)
+    sides = {}
+    for minute in matrix.columns[counts >= min_obs]:
+        rate = ups[minute] / counts[minute]
+        if rate >= min_rate:
+            sides[int(minute)] = "CALL"
+        elif rate <= 1 - min_rate:
+            sides[int(minute)] = "PUT"
+    return sides
+
+
+def walk_forward_ev_profile(df: pd.DataFrame | None, min_rate: float, payout: float,
+                            strategy: str = "time", matrix: pd.DataFrame | None = None,
+                            candidate_minutes: set[int] | None = None) -> dict[tuple[int, str], tuple[float, float, int]]:
+    """Nested chronological replay with payout, entry, spacing and recovery rules."""
+    if df is None or df.empty:
+        return {}
+    matrix = matrix if matrix is not None else _pattern_matrix(df, strategy)
+    if candidate_minutes is not None:
+        matrix = matrix.reindex(columns=sorted(candidate_minutes))
+    if matrix.empty or len(matrix.columns) == 0:
+        return {}
+    if len(matrix) <= MIN_HISTORY_DAYS:
+        return {}
+    dirs = df["dir"].astype(int)
+    pays = df["payout"] if "payout" in df else pd.Series(float("nan"), index=df.index)
+    daily_predictions: list[list[tuple[pd.Timestamp, int, str, float, int]]] = []
+    for day_i in range(MIN_HISTORY_DAYS, len(matrix)):
+        train = matrix.iloc[:day_i]
+        counts = train.notna().sum()
+        ups = train.eq(1).sum()
+        min_obs = _minimum_pattern_observations(day_i, strategy)
+        enough = counts >= min_obs
+        rates = ups.div(counts.where(counts != 0))
+        call = enough & (rates >= min_rate)
+        put = enough & (rates <= 1 - min_rate)
+        test_day = pd.Timestamp(matrix.index[day_i])
+        candidates = [(test_day + pd.Timedelta(minutes=int(m)), "CALL" if is_call else "PUT")
+                      for m, is_call in [(m, True) for m in matrix.columns[call]]
+                      + [(m, False) for m in matrix.columns[put]]]
+        day_predictions = []
+        for entry, side in candidates:
+            entry_key = entry if CANDLE_TIME_IS_OPEN else entry + pd.Timedelta(minutes=1)
+            first = dirs.get(entry_key)
+            if first is None:
+                continue
+            want = 1 if side == "CALL" else -1
+            p1 = pays.get(entry_key)
+            p1 = float(p1) if pd.notna(p1) else payout
+            p1 /= 100.0
+            if first == 0:
+                net, used = 0.0, 1
+            elif first == want:
+                net, used = p1, 1
+            else:
+                second_key = entry_key + pd.Timedelta(minutes=1)
+                second = dirs.get(second_key)
+                if second is None:
+                    continue
+                p2 = pays.get(second_key)
+                p2 = float(p2) if pd.notna(p2) else payout
+                p2 /= 100.0
+                net = -1 + MTG_MULT * p2 if second == want else -1.0 if second == 0 else -(1 + MTG_MULT)
+                used = 2
+            day_predictions.append((entry, entry.hour * 60 + entry.minute, side, net, used))
+        daily_predictions.append(day_predictions)
+
+    # On each test day, only select slots whose earlier validation trades already
+    # meet the sample threshold and have positive payout-adjusted EV. Add that day's
+    # outcomes to the learning history only after its trades have been selected.
+    prior: dict[tuple[int, str], list[float]] = {}
+    selected: dict[tuple[int, str], list[float]] = {}
+    next_free = None
+    for day_predictions in daily_predictions:
+        for entry, minute, side, net, used in day_predictions:
+            key = (minute, side)
+            history = prior.get(key, [])
+            if len(history) < MIN_OOS_TRADES or sum(history) / len(history) <= 0:
+                continue
+            if next_free is not None and entry < next_free:
+                continue
+            selected.setdefault(key, []).append(net)
+            next_free = entry + pd.Timedelta(minutes=max(MIN_GAP_MIN, used))
+        for _entry, minute, side, net, _used in day_predictions:
+            prior.setdefault((minute, side), []).append(net)
+    result = {}
+    for key, values in selected.items():
+        n = len(values)
+        mean = sum(values) / n
+        variance = sum((x - mean) ** 2 for x in values) / (n - 1) if n > 1 else 0.0
+        result[key] = (mean, (variance / n) ** 0.5, n)
+    return result
+
+
+def walk_forward_ev_profiles(df: pd.DataFrame | None, rates: tuple[float, ...], payout: float,
+                             strategy: str, matrix: pd.DataFrame,
+                             candidate_minutes: dict[float, set[int]]) -> dict[float, dict[tuple[int, str], tuple[float, float, int]]]:
+    """Evaluate multiple pattern thresholds in one chronological pass per method."""
+    if df is None or df.empty or matrix.empty or len(matrix) <= MIN_HISTORY_DAYS:
+        return {rate: {} for rate in rates}
+    columns = sorted(set().union(*(candidate_minutes.get(rate, set()) for rate in rates)))
+    matrix = matrix.reindex(columns=columns)
+    if not columns:
+        return {rate: {} for rate in rates}
+    dirs = df["dir"].astype(int)
+    pays = df["payout"] if "payout" in df else pd.Series(float("nan"), index=df.index)
+    daily = {rate: [] for rate in rates}
+    for day_i in range(MIN_HISTORY_DAYS, len(matrix)):
+        train = matrix.iloc[:day_i]
+        counts, ups = train.notna().sum(), train.eq(1).sum()
+        min_obs = _minimum_pattern_observations(day_i, strategy)
+        enough = counts >= min_obs
+        direction_rate = ups.div(counts.where(counts != 0))
+        test_day = pd.Timestamp(matrix.index[day_i])
+        result_cache = {}
+        for rate in rates:
+            choices = []
+            for minute in columns:
+                if minute not in candidate_minutes.get(rate, set()) or not enough.get(minute, False):
+                    continue
+                r = direction_rate.get(minute, float("nan"))
+                if r >= rate:
+                    choices.append((test_day + pd.Timedelta(minutes=int(minute)), "CALL"))
+                elif r <= 1 - rate:
+                    choices.append((test_day + pd.Timedelta(minutes=int(minute)), "PUT"))
+            day_trades = []
+            for entry, side in choices:
+                key = (entry, side)
+                if key not in result_cache:
+                    entry_key = entry if CANDLE_TIME_IS_OPEN else entry + pd.Timedelta(minutes=1)
+                    first = dirs.get(entry_key)
+                    if first is None:
+                        result_cache[key] = None
+                    else:
+                        want = 1 if side == "CALL" else -1
+                        p1 = pays.get(entry_key)
+                        p1 = (float(p1) if pd.notna(p1) else payout) / 100.0
+                        if first == 0:
+                            value = (0.0, 1)
+                        elif first == want:
+                            value = (p1, 1)
+                        else:
+                            second_key = entry_key + pd.Timedelta(minutes=1)
+                            second = dirs.get(second_key)
+                            if second is None:
+                                value = None
+                            else:
+                                p2 = pays.get(second_key)
+                                p2 = (float(p2) if pd.notna(p2) else payout) / 100.0
+                                net = (-1 + MTG_MULT * p2 if second == want else
+                                       -1.0 if second == 0 else -(1 + MTG_MULT))
+                                value = (net, 2)
+                        result_cache[key] = value
+                value = result_cache[key]
+                if value is not None:
+                    net, used = value
+                    day_trades.append((entry, entry.hour * 60 + entry.minute, side, net, used))
+            daily[rate].append(day_trades)
+
+    profiles = {}
+    for rate in rates:
+        prior, selected, next_free = {}, {}, None
+        for day_trades in daily[rate]:
+            for entry, minute, side, net, used in day_trades:
+                key = (minute, side)
+                history = prior.get(key, [])
+                if len(history) >= MIN_OOS_TRADES and sum(history) / len(history) > 0 \
+                        and (next_free is None or entry >= next_free):
+                    selected.setdefault(key, []).append(net)
+                    next_free = entry + pd.Timedelta(minutes=max(MIN_GAP_MIN, used))
+            for _entry, minute, side, net, _used in day_trades:
+                prior.setdefault((minute, side), []).append(net)
+        profile = {}
+        for key, values in selected.items():
+            n = len(values)
+            mean = sum(values) / n
+            variance = sum((x - mean) ** 2 for x in values) / (n - 1) if n > 1 else 0.0
+            profile[key] = (mean, (variance / n) ** 0.5, n)
+        profiles[rate] = profile
+    return profiles
+
+
+def indicator_profile(df: pd.DataFrame) -> dict[int, tuple[int, float, int]]:
+    """Learn past same-minute confluence from RSI, EMA, MACD, bands, and candle streaks."""
+    close = df["close"].astype(float)
+    rsi_value = feed.rsi(close, 14)
+    rsi_vote = pd.Series(0, index=df.index)
+    rsi_vote[(rsi_value <= 30) & (rsi_value.shift(1) > 30)] = 1
+    rsi_vote[(rsi_value >= 70) & (rsi_value.shift(1) < 70)] = -1
+
+    fast = close.ewm(span=9, adjust=False).mean()
+    slow = close.ewm(span=21, adjust=False).mean()
+    ema_vote = pd.Series((fast > slow).astype(int) - (fast < slow).astype(int), index=df.index)
+
+    macd_line = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
+    macd_signal = macd_line.ewm(span=9, adjust=False).mean()
+    macd_vote = pd.Series((macd_line > macd_signal).astype(int) - (macd_line < macd_signal).astype(int), index=df.index)
+
+    mean = close.rolling(20).mean()
+    deviation = close.rolling(20).std(ddof=0)
+    band_vote = pd.Series(0, index=df.index)
+    band_vote[close <= mean - 2 * deviation] = 1
+    band_vote[close >= mean + 2 * deviation] = -1
+
+    direction = df["dir"].astype(int)
+    streak = direction.groupby((direction != direction.shift()).cumsum()).cumcount() + 1
+    streak_vote = pd.Series(0, index=df.index)
+    streak_vote[(streak >= 3) & (direction == 1)] = -1
+    streak_vote[(streak >= 3) & (direction == -1)] = 1
+
+    open_price = df["open"].astype(float)
+    previous_open, previous_close = open_price.shift(1), close.shift(1)
+    bullish_engulfing = (close > open_price) & (previous_close < previous_open) & (open_price <= previous_close) & (close >= previous_open)
+    bearish_engulfing = (close < open_price) & (previous_close > previous_open) & (open_price >= previous_close) & (close <= previous_open)
+    candle_vote = pd.Series(0, index=df.index)
+    candle_vote[bullish_engulfing] = 1
+    candle_vote[bearish_engulfing] = -1
+
+    votes = pd.concat([rsi_vote, ema_vote, macd_vote, band_vote, streak_vote, candle_vote], axis=1)
+    total = votes.sum(axis=1)
+    n_active = votes.ne(0).sum(axis=1)
+    minutes = df.index.hour * 60 + df.index.minute
+    next_minutes = (minutes + 1) % 1440
+    next_direction = df["dir"].shift(-1)
+    minute_gap = df.index.to_series().shift(-1).sub(df.index.to_series()).dt.total_seconds().eq(60)
+    rows = pd.DataFrame({"minute": next_minutes, "vote": total, "active": n_active,
+                         "result": next_direction, "contiguous": minute_gap.to_numpy()}, index=df.index)
+    rows = rows[rows["contiguous"] & (rows["vote"] != 0) & (rows["result"] != 0)]
+    profile = {}
+    for minute, group in rows.groupby("minute"):
+        predicted = group["vote"].map(lambda value: 1 if value > 0 else -1)
+        side = 1 if group["vote"].sum() > 0 else -1
+        accuracy = float((predicted == group["result"]).mean())
+        profile[int(minute)] = (side, accuracy, int(len(group)))
+    return profile
+
+
+def _learning_profile(broker: str, strategy: str = "time") -> dict[tuple[str, int, str], tuple[int, int]]:
+    """Deduplicated outcomes from all saved signal lists, grouped by pair, 15m slot, and side."""
+    try:
+        with open(LEARNING_DB_FILE, encoding="utf-8") as file:
+            learning_db = json.load(file)
+    except (OSError, ValueError):
+        learning_db = {"seen": {}}
+    seen = learning_db.setdefault("seen", {})
+    db = _db()
+    changed = False
+    for chat in db.values():
+        if not isinstance(chat, dict):
+            continue
+        for saved in chat.get("lists", []):
+            for item in saved.get("signals", []):
+                if item.get("broker", "quotex") != broker:
+                    continue
+                if item.get("strategy", "time") != strategy:
+                    continue
+                result = item.get("result")
+                if result not in ("WIN", "WIN1", "LOSS", "LOSS_TIE"):
+                    continue
+                pair, side, entry = item.get("pair"), item.get("side"), item.get("entry")
+                if not pair or not side or not entry:
+                    continue
+                unique_key = "|".join((broker, pair, entry, side, strategy))
+                legacy_key = "|".join((broker, pair, entry, side))
+                if unique_key in seen or (strategy == "time" and legacy_key in seen):
+                    continue
+                seen[unique_key] = "WIN" if result in ("WIN", "WIN1") else "LOSS"
+                changed = True
+    if changed:
+        with open(LEARNING_DB_FILE, "w", encoding="utf-8") as file:
+            json.dump(learning_db, file)
+
+    profile = {}
+    normalized_seen = set()
+    for unique_key, outcome in seen.items():
+        parts = unique_key.split("|")
+        if len(parts) not in (4, 5):
+            continue
+        key_broker, pair, entry, side = parts[:4]
+        key_strategy = parts[4] if len(parts) == 5 else "time"
+        if key_broker != broker:
+            continue
+        if key_strategy != strategy:
+            continue
+        normalized_key = (key_broker, pair, entry, side, key_strategy)
+        if normalized_key in normalized_seen:
+            continue
+        normalized_seen.add(normalized_key)
+        try:
+            entry_time = datetime.fromisoformat(entry)
+        except (TypeError, ValueError):
+            continue
+        minute = entry_time.hour * 60 + entry_time.minute
+        bucket = minute // 15
+        record = profile.setdefault((pair, bucket, side), [0, 0])
+        record[0 if outcome == "WIN" else 1] += 1
+    return {key: (values[0], values[1]) for key, values in profile.items()}
+
+
+def _record_learning(sigs: list[Signal]) -> None:
+    """Persist each resolved signal once so learning survives saved-list pruning."""
+    try:
+        with open(LEARNING_DB_FILE, encoding="utf-8") as file:
+            learning_db = json.load(file)
+    except (OSError, ValueError):
+        learning_db = {"seen": {}}
+    seen = learning_db.setdefault("seen", {})
+    changed = False
+    for sig in sigs:
+        if sig.result not in ("WIN", "WIN1", "LOSS", "LOSS_TIE"):
+            continue
+        key = "|".join((sig.broker or "quotex", sig.pair, sig.entry, sig.side, sig.strategy or "time"))
+        legacy_key = "|".join((sig.broker or "quotex", sig.pair, sig.entry, sig.side))
+        if key not in seen and not ((sig.strategy or "time") == "time" and legacy_key in seen):
+            seen[key] = "WIN" if sig.result in ("WIN", "WIN1") else "LOSS"
+            changed = True
+    if changed:
+        with open(LEARNING_DB_FILE, "w", encoding="utf-8") as file:
+            json.dump(learning_db, file)
+
+
+def pretty_name(m: dict) -> str:
+    """Prefer the API's display_name (e.g. 'AUD/CAD (OTC)'); else build one from the symbol."""
+    if m.get("display_name"):
+        return str(m["display_name"])
+    sym = m["symbol"]
+    otc = sym.endswith("_otc")
+    base = sym[:-4] if otc else sym
+    if len(base) == 6 and base.isalpha():
+        base = base[:3] + "/" + base[3:]
+    return base + (" (OTC)" if otc else "")
+
+
+def _payout(market: dict, default: float = 0.0) -> float:
+    try:
+        value = market.get("payout_percent")
+        return float(value) if value is not None else default
+    except (TypeError, ValueError):
+        return default
+
+
+def eligible_pairs(open_m: dict, market: str = "both", min_payout: float | None = None) -> list[dict]:
+    """Return open pairs meeting the selected payout floor and market type."""
+    mp = MIN_PAYOUT if min_payout is None else min_payout
+
+    def wanted(sym: str) -> bool:
+        return market == "both" or sym.endswith("_otc") == (market == "otc")
+    return sorted((m for m in open_m.values()
+                   if wanted(m["symbol"]) and _payout(m) >= mp),
+                  key=lambda m: (-_payout(m), m["symbol"]))
+
+
+def no_pairs_message(open_m: dict, market: str, mp: float) -> str:
+    label = MARKET_LABEL[market]
+    mk = [m for m in open_m.values() if market == "both" or m["symbol"].endswith("_otc") == (market == "otc")]
+    if not mk:
+        extra = " Real markets trade Monday to Friday only; OTC is open 24/7." if market != "otc" else ""
+        return f"No {label} pairs are open right now.{extra}"
+    best = max(_payout(m) for m in mk)
+    return f"{len(mk)} {label} pairs are open, but none pays >= {mp:.0f}% (best is {best:.0f}%)."
+
+
+async def generate_future(session, hours: int | None = None, max_pairs: int | None = None,
+                          market: str = "both", pairs: list[str] | None = None, progress=None,
+                          min_conf: float | None = None, minutes: int | None = None, window=None,
+                          min_payout: float | None = None, broker: str = "quotex"):
+    """pairs=None -> Auto (all eligible pairs, up to AUTO_MAX_PAIRS); otherwise only those pairs.
+    Window: explicit (start, end) in FEED tz, else the next `minutes` (or `hours`) minutes."""
+    hours = hours or FUTURE_HOURS
+    max_pairs = max_pairs or AUTO_MAX_PAIRS
+    rates = ((min_conf / 100,) if min_conf is not None
+             else PATTERN_FILTER_RATES or (MIN_RATE,))
+    open_m = await feed.get_open_markets(session, broker)
+    mp = MIN_PAYOUT if min_payout is None else min_payout
+    ranked = eligible_pairs(open_m, market, mp)
+    if pairs is not None:
+        chosen_set = set(pairs)
+        ranked = [m for m in ranked if m["symbol"] in chosen_set]
+    elif market == "both" and len(ranked) > max_pairs:
+        # Preserve real-market coverage: one combined payout sort can let OTC pairs
+        # consume the entire auto-scan cap before any real pair is analyzed.
+        otc = [m for m in ranked if m["symbol"].endswith("_otc")]
+        real = [m for m in ranked if not m["symbol"].endswith("_otc")]
+        half = max_pairs // 2
+        selected = otc[:max_pairs - half] + real[:half]
+        selected_symbols = {m["symbol"] for m in selected}
+        if len(selected) < max_pairs:
+            remaining = [m for m in ranked if m["symbol"] not in selected_symbols]
+            selected.extend(remaining[:max_pairs - len(selected)])
+        ranked = sorted(selected, key=lambda m: (-_payout(m), m["symbol"]))
+    else:
+        ranked = ranked[:max_pairs]
+    if not ranked:
+        return no_pairs_message(open_m, market, mp), [], None
+    payouts = {m["symbol"]: _payout(m, DEFAULT_PAYOUT) for m in ranked}
+    names = {m["symbol"]: pretty_name(m) for m in ranked}
+    pairs = [m["symbol"] for m in ranked]
+
+    if window:
+        start, end = window
+        n_slots = max(0, int((end - start).total_seconds() // 60))
+    else:
+        start = now_feed().replace(second=0, microsecond=0) + timedelta(minutes=LEAD_MIN)
+        n_slots = minutes or hours * 60
+    slots = [start + timedelta(minutes=i) for i in range(max(n_slots, 1))]
+    cands, used = [], 0
+    nohist = short = 0
+    day_counts: list[int] = []
+    learning_profiles = {strategy: _learning_profile(broker, strategy)
+                         for strategy in ("time", "trend", "meanrev")}
+
+    async def _load(pr):
+        try:
+            return pr, await load_history(session, pr, MAX_HISTORY_DAYS, broker)
+        except Exception as e:
+            return pr, e
+
+    tasks = [asyncio.create_task(_load(pr)) for pr in pairs]
+    for i, fut in enumerate(asyncio.as_completed(tasks), 1):
+        pr, df = await fut
+        if isinstance(df, Exception) or df is None:
+            nohist += 1
+        else:
+            nd = history_days(df)
+            day_counts.append(nd)
+            short += nd < MIN_HISTORY_DAYS
+            used += 1
+            # Each method contributes a time-of-day pattern vote. We rank
+            # candidates by distinct-method agreement and historical direction
+            # consistency; no positive-EV or minimum-OOS-trade gate is applied.
+            slot_votes: dict[int, dict[str, dict[str, tuple[float, float, int]]]] = {}
+            for strategy in ("time", "trend", "meanrev"):
+                matrix = await asyncio.to_thread(_pattern_matrix, df, strategy)
+                for rate in rates:
+                    sides = await asyncio.to_thread(future_pattern_sides, df, rate, strategy, matrix)
+                    for minute, side in sides.items():
+                        column = matrix.get(minute)
+                        observations = column.dropna() if column is not None else pd.Series(dtype=float)
+                        if observations.empty:
+                            continue
+                        wanted = 1 if side == "CALL" else -1
+                        consistency = float((observations == wanted).mean())
+                        votes = slot_votes.setdefault(minute, {}).setdefault(side, {})
+                        previous = votes.get(strategy)
+                        vote = (rate, consistency, len(observations))
+                        if previous is None or (rate, consistency) > (previous[0], previous[1]):
+                            votes[strategy] = vote
+
+            for ts in slots:
+                sides = slot_votes.get(ts.hour * 60 + ts.minute, {})
+                if not sides:
+                    continue
+                ranked_sides = sorted(
+                    sides.items(),
+                    key=lambda item: (len(item[1]),
+                                      max(v[0] for v in item[1].values()),
+                                      sum(v[1] for v in item[1].values()) / len(item[1])),
+                    reverse=True,
+                )
+                if len(ranked_sides) > 1:
+                    first_score = (len(ranked_sides[0][1]),
+                                   max(v[0] for v in ranked_sides[0][1].values()),
+                                   sum(v[1] for v in ranked_sides[0][1].values()) / len(ranked_sides[0][1]))
+                    second_score = (len(ranked_sides[1][1]),
+                                    max(v[0] for v in ranked_sides[1][1].values()),
+                                    sum(v[1] for v in ranked_sides[1][1].values()) / len(ranked_sides[1][1]))
+                    if first_score == second_score:
+                        continue  # conflicting model votes with no clear rank winner
+                side, model_votes = ranked_sides[0]
+                best_model = max(model_votes, key=lambda key: (model_votes[key][0], model_votes[key][1]))
+                filter_rate = max(v[0] for v in model_votes.values())
+                consistency = sum(v[1] for v in model_votes.values()) / len(model_votes)
+                learner_results = [learning_profiles[model].get((pr, (ts.hour * 60 + ts.minute) // 15, side), (0, 0))
+                                   for model in model_votes]
+                learner_wins = sum(value[0] for value in learner_results)
+                learner_losses = sum(value[1] for value in learner_results)
+                learner_n = learner_wins + learner_losses
+                learner_rate = (learner_wins + 1) / (learner_n + 2)
+                cands.append(Signal(
+                    pr, ts.isoformat(), side, payout=payouts[pr], name=names[pr], broker=broker,
+                    model_score=consistency * 100, ta_votes=len(model_votes),
+                    learner_n=learner_n, learner_rate=learner_rate * 100,
+                    strategy=best_model, filter_rate=filter_rate,
+                ))
+        if progress:
+            try:
+                await progress(i, len(pairs), pr, len(cands))   # pairs done, latest pair, signals so far
+            except Exception:
+                pass
+    if used == 0:
+        return f"Couldn't load {broker.replace('_', ' ').title()} history for any eligible pair (check /diag and the broker feed status).", [], None
+
+    # Rank by model agreement, pattern strength and (when available) prior user
+    # outcomes; spacing remains enforced so listed entries can be traded in order.
+    unique_candidates = {}
+    for candidate in cands:
+        key = (candidate.pair, candidate.entry)
+        current = unique_candidates.get(key)
+        candidate_rank = (candidate.ta_votes, candidate.filter_rate,
+                          candidate.learner_rate, candidate.learner_n, candidate.model_score)
+        current_rank = ((current.ta_votes, current.filter_rate, current.learner_rate,
+                         current.learner_n, current.model_score) if current else None)
+        if current is None or candidate_rank > current_rank:
+            unique_candidates[key] = candidate
+    cands = list(unique_candidates.values())
+    cands.sort(key=lambda s: (-s.ta_votes, -s.filter_rate, -s.learner_rate, -s.learner_n, -s.model_score))
+    pools = ([[c for c in cands if c.pair.endswith("_otc")], [c for c in cands if not c.pair.endswith("_otc")]]
+             if market == "both" else [cands])
+    pools = [pl for pl in pools if pl]
+    pos, chosen = [0] * len(pools), []
+
+    def fits(c) -> bool:
+        tc = datetime.fromisoformat(c.entry)
+        return all(abs((tc - datetime.fromisoformat(x.entry)).total_seconds()) >= MIN_GAP_MIN * 60 for x in chosen)
+
+    while len(chosen) < MAX_LIST and any(pos[i] < len(pools[i]) for i in range(len(pools))):
+        for i, pool in enumerate(pools):
+            while pos[i] < len(pool):
+                c = pool[pos[i]]
+                pos[i] += 1
+                if fits(c):
+                    chosen.append(c)
+                    break
+            if len(chosen) >= MAX_LIST:
+                break
+    chosen.sort(key=lambda s: s.entry)
+
+    display_start = start if window else slots[0]
+    display_end = end if window else slots[-1] + timedelta(minutes=1)
+    w_start = feed_to_display(display_start)
+    w_end = feed_to_display(display_end)
+    lines = [f"▬▬ {BOT_NAME.upper()} FUTURE SIGNALS ▬▬", f"BROKER: {'POCKET OPTION' if broker == 'pocket_option' else 'QUOTEX'}", LINE,
+             f"📅 - {w_start.strftime('%Y-%m-%d')}",
+             f"⏱ {w_start.strftime('%H:%M')} - {w_end.strftime('%H:%M')} {tz_label()}",
+             f"🎯 AUTO FILTER SCAN: {', '.join(f'{x:.0%}' for x in rates)}",
+             f"🔎 PAIR COVERAGE: {sum(not m['symbol'].endswith('_otc') for m in ranked)} REAL · "
+             f"{sum(m['symbol'].endswith('_otc') for m in ranked)} OTC", LINE,
+             "<pre>" + html.escape(f"{'PAIR':<13} {'PAY%':>4} {'MOD':<4} {'F':>2} {'AG':>4} {'TIME':>5} {'SIDE':<4} {'RES':<3}"),
+             ]
+    lines += ["F = pattern filter · AG = agreeing model families / 3 · codes: TOD, TRND, MR.",
+              "Agreement is a ranking signal, not a tested win rate or profitability claim."]
+    for sg in chosen:
+        t = feed_to_display(datetime.fromisoformat(sg.entry)).strftime("%H:%M")
+        label = (sg.name or sg.pair).upper().replace(" (OTC)", " OTC")[:13]
+        model = {"time": "TOD", "trend": "TRND", "meanrev": "MR"}.get(sg.strategy, sg.strategy[:4].upper())
+        agreement = f"{sg.ta_votes}/3"
+        result = ICONS[sg.result]
+        row = f"{label:<13} {sg.payout:>3.0f}% {model:<4} {sg.filter_rate * 100:>2.0f} {agreement:>4} {t:>5} {sg.side:<4} {result:<3}"
+        lines.append(html.escape(row))
+    if chosen:
+        lines.append("</pre>")
+    if not chosen:
+        lines += ["No entries matched the configured historical pattern filters in this window.",
+                  f"Scanned {', '.join(f'{x:.0%}' for x in rates)} pattern filters; no model direction matched the future slots."]
+        med = sorted(day_counts)[len(day_counts) // 2] if day_counts else 0
+        lines.append(f"History loaded: {used}/{len(pairs)} pairs · {len(cands)} pattern candidates before spacing.")
+        if nohist:
+            lines.append(f"ℹ️ {nohist} pair(s) returned no history data from the feed.")
+        if short:
+            lines.append(f"ℹ️ {short} pair(s) have under {MIN_HISTORY_DAYS} trading days of history (typical: {med}).")
+    lines.append(LINE)
+    stat_lines = [f"📊 {used} pairs · {len(cands)} pattern candidates before spacing"]
+    lines += ["⚠️ PLACE TRADE AT EXACT 00 SECONDS!", f"🕊 {BOT_NAME}"]
+    meta = {"window": [display_start.isoformat(), display_end.isoformat()],
+            "conf": round(rates[0] * 100) if len(rates) == 1 else None,
+            "filters": [round(x * 100) for x in rates], "market": market,
+            "ranking": "model_consensus", "stats": stat_lines}
+    return "\n".join(lines), chosen, meta
+
+
+async def diagnose(session, market: str = "real", sample: int = 6, broker: str = "quotex") -> str:
+    """Explains why a market gives no signals: feed health, open pairs, payouts, history length, patterns."""
+    broker_label = "POCKET OPTION" if broker == "pocket_option" else "QUOTEX"
+    lines = [f"🩺 {broker_label} DIAGNOSIS", LINE]
+    try:
+        st = await feed.api_get(session, "/status", broker=broker)
+        w = st.get("worker", {})
+        lines.append(f"Feed: socket {w.get('socket')} · last candle {w.get('last_candle_at')} · oldest stored {st.get('oldest_stored')}")
+    except Exception as e:
+        lines.append(f"Feed status unavailable ({e})")
+    allm = await feed.get_all_markets(session, broker)
+    info = {}
+    for label, is_otc in (("OTC", True), ("REAL", False)):
+        mk = [m for s_, m in allm.items() if s_.endswith("_otc") == is_otc]
+        op = [m for m in mk if m.get("open")]
+        pays = sorted(_payout(m) for m in op)
+        ok = [x for x in pays if x >= MIN_PAYOUT]
+        info[label] = (len(mk), len(op), len(ok), pays)
+        lines.append(f"{label}: {len(mk)} pairs · {len(op)} open · {len(ok)} pay >= {MIN_PAYOUT:.0f}%"
+                     + (f" (best {pays[-1]:.0f}%, lowest open {pays[0]:.0f}%)" if pays else ""))
+    open_m = {s_: m for s_, m in allm.items() if m.get("open")}
+    label = "REAL" if market == "real" else "OTC" if market == "otc" else "REAL"
+    pool = eligible_pairs(open_m, "real" if label == "REAL" else "otc") or [
+        m for m in open_m.values() if m["symbol"].endswith("_otc") == (label == "OTC")]
+    lines += [LINE, f"History check ({label}, {min(sample, len(pool))} of {len(pool)} pairs):"]
+    day_list = []
+    for m in pool[:sample]:
+        try:
+            df = await load_history(session, m["symbol"], MAX_HISTORY_DAYS, broker)
+        except Exception as e:
+            lines.append(f"• {pretty_name(m)}: history failed ({e})")
+            continue
+        if df is None or df.empty:
+            lines.append(f"• {pretty_name(m)}: no candles returned")
+            continue
+        nd = history_days(df)
+        day_list.append(nd)
+        pat = [len(find_patterns(df, c)[0]) for c in (0.75, 0.80, 0.85)]
+        lines.append(f"• {pretty_name(m)}: {len(df)} candles · {nd} days · {df.index.min():%m-%d %H:%M} → "
+                     f"{df.index.max():%m-%d %H:%M} · patterns {pat[0]}/{pat[1]}/{pat[2]} (75/80/85%)")
+    lines.append(LINE)
+    total, op, ok, pays = info[label]
+    if op == 0:
+        lines.append(f"➡️ No {label} pairs are open right now." + (" Real markets trade Monday to Friday only." if label == "REAL" else ""))
+    elif ok == 0:
+        lines.append(f"➡️ {label} pairs are open but none pays >= {MIN_PAYOUT:.0f}% (best {pays[-1]:.0f}%). "
+                     f"In the menu, pick a lower payout filter, or lower MIN_PAYOUT in .env.")
+    elif day_list and max(day_list) < MIN_HISTORY_DAYS:
+        lines.append(f"➡️ The feed only holds {max(day_list)} trading days for these pairs; {MIN_HISTORY_DAYS} are needed. "
+                     "Wait for history to build up (or set MIN_HISTORY_DAYS lower).")
+    elif not day_list:
+        lines.append("➡️ No history could be loaded for these pairs: check /raw and the feed status above.")
+    else:
+        lines.append(f"➡️ Data looks usable ({ok} pairs pass the payout filter, {max(day_list)} days of history). "
+                     "If the list is empty, check which historical pattern filters matched the requested window.")
+    lines.insert(1, f"BROKER: {broker_label}")
+    return "\n".join(lines)[:4000]
+
+
+WINDOW_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*(?:-|–|—|to)\s*(\d{1,2})[:.](\d{2})\s*$", re.I)
+
+
+def parse_window(text: str):
+    """Parse a DISPLAY-time interval with an exclusive end into FEED times."""
+    m = WINDOW_RE.match(text or "")
+    if not m:
+        return None, "Couldn't read that. Use START-END, e.g. 22:30-23:10"
+    sh, sm, eh, em = map(int, m.groups())
+    if sh > 23 or eh > 23 or sm > 59 or em > 59:
+        return None, "That isn't a valid time."
+    start_minute = sh * 60 + sm
+    end_minute = eh * 60 + em
+    length = (end_minute - start_minute) % 1440
+    if length == 0:
+        return None, "Start and end times must be different (maximum one day)."
+    if length > MAX_WINDOW_MIN:
+        return None, f"Window too long (max {MAX_WINDOW_MIN} minutes)."
+    now_d = feed_to_display(now_feed()).replace(second=0, microsecond=0)
+    requested_start = now_d.replace(hour=sh, minute=sm)
+    if end_minute <= start_minute:
+        requested_start += timedelta(days=1)
+    start = requested_start
+    end = start + timedelta(minutes=length)
+    note = ""
+    earliest = now_d + timedelta(minutes=LEAD_MIN)
+    if end <= earliest:
+        start, end = start + timedelta(days=1), end + timedelta(days=1)
+        note = "That window has passed or starts too soon, so I used tomorrow's."
+    elif start < earliest:
+        start = earliest
+        note = f"Start moved to {LEAD_MIN} minutes from now; the requested end time was kept."
+    if end <= start:
+        return None, "Window is too short."
+    return (display_to_feed(start), display_to_feed(end)), note
+
+
+# ---------- storage (several saved lists per chat) ----------
+MAX_SAVED = int(os.getenv("MAX_SAVED_LISTS", "10"))
+MTG_MULT = float(os.getenv("MTG_MULTIPLIER", "2"))     # stake multiplier on the martingale step (for net P/L)
+
+
+def _db() -> dict:
+    try:
+        return json.load(open(DB_FILE))
+    except Exception:
+        return {}
+
+
+def _chat(db: dict, chat_id: int) -> dict:
+    c = db.get(str(chat_id))
+    if isinstance(c, list):          # legacy format: a bare list of signals
+        c = {"lists": [{"id": 1, "created": None, "window": None, "conf": None, "market": None,
+                        "origin": "bot_generated", "signals": c}], "active": 1}
+    if not isinstance(c, dict):
+        c = {"lists": [], "active": None}
+    # Saved lists predating origin tags came from Future Signals.
+    for item in c.get("lists", []):
+        if isinstance(item, dict):
+            item.setdefault("origin", "bot_generated")
+    return c
+
+
+def _write(db: dict) -> None:
+    json.dump(db, open(DB_FILE, "w"))
+
+
+def save_list(chat_id: int, sigs: list[Signal], meta: dict | None = None,
+              activate: bool = True) -> int:
+    """Append a saved list; optionally preserve the currently active list."""
+    db = _db()
+    c = _chat(db, chat_id)
+    nid = max([l["id"] for l in c["lists"]], default=0) + 1
+    entry = {"id": nid, "created": now_feed().isoformat(), "window": None, "conf": None, "market": None}
+    entry.update(meta or {})
+    # Durable identity for downstream features such as PnL eligibility.
+    entry.setdefault("list_uid", f"{chat_id}-{nid}-{entry['created']}")
+    entry["signals"] = [asdict(x) for x in sigs]
+    _record_learning(sigs)
+    lists = c["lists"] + [entry]
+    if not activate and c.get("active") is not None:
+        # A separate check must not evict the active list just because it is
+        # older than the normal saved-list retention window.
+        active_entry = next((item for item in lists if item["id"] == c["active"]), None)
+        recent = lists[-MAX_SAVED:]
+        if active_entry is not None and all(item["id"] != active_entry["id"] for item in recent):
+            recent = [active_entry] + recent
+        c["lists"] = recent
+    else:
+        c["lists"] = lists[-MAX_SAVED:]
+    if activate or c.get("active") is None:
+        c["active"] = nid
+    db[str(chat_id)] = c
+    _write(db)
+    return nid
+
+
+def load_active(chat_id: int):
+    c = _chat(_db(), chat_id)
+    for l in c["lists"]:
+        if l["id"] == c["active"]:
+            return l, [Signal(**x) for x in l["signals"]]
+    return None, []
+
+
+def load_list(chat_id: int) -> list[Signal]:
+    return load_active(chat_id)[1]
+
+
+def update_active(chat_id: int, sigs: list[Signal]) -> None:
+    db = _db()
+    c = _chat(db, chat_id)
+    for l in c["lists"]:
+        if l["id"] == c["active"]:
+            l["signals"] = [asdict(x) for x in sigs]
+    _record_learning(sigs)
+    db[str(chat_id)] = c
+    _write(db)
+
+
+def mark_session_report_sent(chat_id: int, list_uid: str) -> None:
+    """Persist the one-time channel report marker for a generated list."""
+    db = _db()
+    c = _chat(db, chat_id)
+    for item in c["lists"]:
+        if item.get("list_uid") == list_uid:
+            item["session_report_sent"] = True
+            break
+    db[str(chat_id)] = c
+    _write(db)
+
+
+def list_saved(chat_id: int) -> list[dict]:
+    return list(reversed(_chat(_db(), chat_id)["lists"]))      # newest first
+
+
+def set_active(chat_id: int, list_id: int) -> bool:
+    db = _db()
+    c = _chat(db, chat_id)
+    if not any(l["id"] == list_id for l in c["lists"]):
+        return False
+    c["active"] = list_id
+    db[str(chat_id)] = c
+    _write(db)
+    return True
+
+
+def list_label(l: dict) -> str:
+    n = len(l["signals"])
+    if l.get("window"):
+        a = feed_to_display(datetime.fromisoformat(l["window"][0]))
+        b = feed_to_display(datetime.fromisoformat(l["window"][1]))
+        return f"{a.strftime('%m-%d')} {a.strftime('%H:%M')}-{b.strftime('%H:%M')} · {n} signals"
+    return f"List #{l['id']} · {n} signals"
+
+
+# ---------- checking (direct + 1 martingale step) ----------
+ACTIVE_RESULTS = ("PENDING", "NO DATA", "MTG_WAIT")
+ICONS = {"WIN": "✅", "WIN1": "✅¹", "LOSS": "❌", "LOSS_TIE": "❌", "TIE": "➖",
+         "PENDING": "⏳", "MTG_WAIT": "⏳¹", "NO DATA": "❓"}
+
+
+def _dir_at(df, key):
+    if df is None or key not in df.index:
+        return None
+    return int(df.loc[key, "dir"])
+
+
+def evaluate(s: Signal, df, now: datetime) -> str:
+    """WIN = won on the entry candle. WIN1 = lost it, won the NEXT candle (MTG 1).
+    LOSS = lost both. LOSS_TIE = lost the first, the MTG candle was a doji (refunded).
+    MTG_WAIT = lost the first, MTG candle not closed yet. TIE = first candle was a doji."""
+    shift = timedelta(0) if CANDLE_TIME_IS_OPEN else timedelta(minutes=1)
+    entry = datetime.fromisoformat(s.entry)
+    d0 = _dir_at(df, pd.Timestamp(entry + shift))
+    if d0 is None:
+        return "NO DATA"
+    if d0 == 0:
+        return "TIE"
+    want = 1 if s.side == "CALL" else -1
+    if d0 == want:
+        return "WIN"
+    if entry + timedelta(seconds=120 + SETTLE_SECONDS) > now:
+        return "MTG_WAIT"
+    d1 = _dir_at(df, pd.Timestamp(entry + timedelta(minutes=1) + shift))
+    if d1 is None:
+        return "NO DATA"
+    if d1 == 0:
+        return "LOSS_TIE"
+    return "WIN1" if d1 == want else "LOSS"
+
+
+async def check_signals(session, sigs: list[Signal], broker: str | None = None) -> list[Signal]:
+    now = now_feed()
+    eligible = [s for s in sigs if datetime.fromisoformat(s.entry) <= now]
+    by_pair: dict[tuple[str, str], list[Signal]] = {}
+    for s in eligible:
+        source = broker or s.broker
+        s.broker = source
+        by_pair.setdefault((source, s.pair), []).append(s)
+
+    async def one(source, pair, group):
+        earliest = min(datetime.fromisoformat(s.entry) for s in group)
+        count = min(max(int((now - earliest).total_seconds() // 60) + 6, 10), MAX_FETCH)
+        df = feed.parse_candles(await feed.api_get(session, "/candles", broker=source, pair=pair, count=count), source)
+        for s in group:
+            if s.result in ACTIVE_RESULTS and datetime.fromisoformat(s.entry) + timedelta(seconds=60 + SETTLE_SECONDS) <= now:
+                s.result = evaluate(s, df, now)
+
+    async def update_payouts(source, group):
+        markets = await feed.get_all_markets(session, source)
+        for signal in group:
+            market = markets.get(signal.pair)
+            if market and market.get("payout_percent") is not None:
+                signal.payout = float(market["payout_percent"])
+
+    res = await asyncio.gather(*[one(source, pair, group) for (source, pair), group in by_pair.items()], return_exceptions=True)
+    payout_groups: dict[str, list[Signal]] = {}
+    for (source, _), group in by_pair.items():
+        payout_groups.setdefault(source, []).extend(group)
+    await asyncio.gather(*(update_payouts(source, group) for source, group in payout_groups.items()), return_exceptions=True)
+    failures = [r for r in res if isinstance(r, Exception)]
+    for ((source, p), g), r in zip(by_pair.items(), res):
+        if isinstance(r, Exception):
+            log.warning("check %s (%s) failed: %s", p, source, r)      # keep the previous results for this pair
+    if by_pair and len(failures) == len(by_pair):
+        raise RuntimeError(f"feed unavailable ({failures[0]})")
+    return sigs
+
+
+def net_units(s: Signal) -> float | None:
+    p = s.payout / 100
+    return {"WIN": p, "WIN1": -1 + MTG_MULT * p, "LOSS": -(1 + MTG_MULT),
+            "LOSS_TIE": -1.0, "TIE": 0.0}.get(s.result)
+
+
+def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | list = ()) -> str:
+    entries = sorted(datetime.fromisoformat(s.entry) for s in sigs)
+    if meta and meta.get("window"):
+        ws, we = (datetime.fromisoformat(x) for x in meta["window"])
+    else:
+        ws, we = entries[0], entries[-1] + timedelta(minutes=1)
+    ws, we = feed_to_display(ws), feed_to_display(we)
+
+    cnt = lambda *codes: sum(s.result in codes for s in sigs)
+    wins, losses = cnt("WIN", "WIN1"), cnt("LOSS", "LOSS_TIE")
+    pending, ties, nodata = cnt("PENDING", "MTG_WAIT"), cnt("TIE"), cnt("NO DATA")
+    totals = f"Total: {len(sigs)}  |  Wins: {wins}  |  Losses: {losses}"
+    if pending:
+        totals += f" | Pending: {pending}"
+    if ties:
+        totals += f" | Ties: {ties}"
+    if nodata:
+        totals += f" | No data: {nodata}"
+
+    brokers = {s.broker for s in sigs}
+    broker_label = "POCKET OPTION" if brokers == {"pocket_option"} else "QUOTEX" if brokers == {"quotex"} else "MIXED BROKERS"
+    lines = [f"▬▬ {BOT_NAME.upper()} SESSION REPORT ▬▬", f"BROKER: {broker_label}", LINE,
+             f"📅 - {ws.strftime('%Y-%m-%d')}",
+             f"⏱ {ws.strftime('%H:%M')} - {we.strftime('%H:%M')} {tz_label()}",
+             LINE, totals, LINE]
+
+    def section(title, items):
+        if not items:
+            return
+        table = [f"{'PAIR':<13} {'PAY%':>4} {'MOD':<4} {'F':>2} {'AG':>4} {'TIME':>5} {'SIDE':<4} {'RES':<3}"]
+        for sg in sorted(items, key=lambda x: x.entry):
+            t = feed_to_display(datetime.fromisoformat(sg.entry)).strftime("%H:%M")
+            pair_label = (sg.name or sg.pair).upper().replace(" (OTC)", " OTC")[:13]
+            model = {"time": "TOD", "trend": "TRND", "meanrev": "MR"}.get(sg.strategy, sg.strategy[:4].upper())
+            filter_text = f"{sg.filter_rate * 100:.0f}" if sg.filter_rate else "-"
+            agreement = f"{sg.ta_votes}/3" if sg.ta_votes else "-"
+            result = ICONS[sg.result]
+            table.append(f"{pair_label:<13} {sg.payout:>3.0f}% {model:<4} {filter_text:>2} {agreement:>4} {t:>5} {sg.side:<4} {result:<3}")
+        lines.extend([f"⚡ {title} ⚡", LINE, "<pre>" + html.escape("\n".join(table)) + "</pre>", LINE])
+        lines.append(LINE)
+
+    section("OTC MARKETS", [s for s in sigs if s.pair.endswith("_otc")])
+    section("REAL MARKETS", [s for s in sigs if not s.pair.endswith("_otc")])
+
+    settled = [s for s in sigs if s.result in ("WIN", "WIN1", "LOSS", "LOSS_TIE")]
+    if settled and SHOW_STATS:
+        direct, mtg_w = cnt("WIN"), cnt("WIN1")
+        lines.append(f"Direct wins {direct} · MTG1 wins {mtg_w} · lost both {cnt('LOSS', 'LOSS_TIE')}")
+        lines.append(f"Win rate: {wins / len(settled) * 100:.0f}% with MTG1 · "
+                     f"{direct / len(settled) * 100:.0f}% direct only")
+        net = sum(net_units(s) for s in sigs if net_units(s) is not None)
+        lines.append(f"Net (1 unit, MTG1 at {MTG_MULT:g}x): {net:+.2f} units")
+        if mtg_w + cnt("LOSS", "LOSS_TIE"):
+            avg_p = sum(s.payout for s in settled) / len(settled) / 100
+            lines.append(f"One double loss costs {1 + MTG_MULT:g} units, about {(1 + MTG_MULT) / avg_p:.1f} direct wins to recover.")
+        if len(settled) < 30:
+            lines.append("Small sample: too few trades to tell skill from luck.")
+    lines.extend(extra_lines)
+    if SHOW_STATS:
+        lines.append("✅¹ = won on the 1st martingale step")
+    if nodata:
+        lines.append("❓ = candle not available (too old, pair closed, or feed gap)")
+    lines.append(f"🕊 {BOT_NAME}")
+    return "\n".join(line if line.startswith("<pre>") else html.escape(line) for line in lines)
+
+
+# ---------- completed future-list reports ----------
+def format_session_report(meta: dict | None, sigs: list[Signal]) -> str:
+    """Compact channel report for a completed generated Future Signals list."""
+    entries = sorted(sigs, key=lambda signal: signal.entry)
+    if not entries:
+        return ""
+    start = datetime.fromisoformat(entries[0].entry)
+    end = datetime.fromisoformat(entries[-1].entry) + timedelta(minutes=1)
+    wins = sum(s.result in ("WIN", "WIN1") for s in entries)
+    losses = sum(s.result in ("LOSS", "LOSS_TIE") for s in entries)
+    direct = sum(s.result == "WIN" for s in entries)
+    mtg = sum(s.result == "WIN1" for s in entries)
+    ties = sum(s.result == "TIE" for s in entries)
+    settled = wins + losses
+    brokers = {s.broker for s in entries}
+    broker_label = "POCKET OPTION" if brokers == {"pocket_option"} else "QUOTEX" if brokers == {"quotex"} else "MIXED BROKERS"
+    lines = [f"▬▬ {BOT_NAME.upper()} SESSION REPORT ▬▬", f"BROKER: {broker_label}", LINE,
+             f"📅 - {feed_to_display(start):%Y-%m-%d}",
+             f"⏱ {feed_to_display(start):%H:%M} - {feed_to_display(end):%H:%M} {tz_label()}", LINE,
+             f"Total: {len(entries)} | Wins: {wins} | Losses: {losses}" + (f" | Ties: {ties}" if ties else ""),
+             f"🎯 Win rate: {wins / settled * 100:.1f}% incl. MTG 1 · {direct / settled * 100:.1f}% direct" if settled else "🎯 Win rate: n/a",
+             f"✅ Direct wins {direct} · ✅¹ MTG 1 wins {mtg}", LINE]
+    for signal in entries:
+        time_label = feed_to_display(datetime.fromisoformat(signal.entry)).strftime("%H:%M")
+        pair = (signal.name or signal.pair).upper()
+        lines.append(f"□ M1 {pair} - {time_label} - {signal.side}  {ICONS.get(signal.result, '❓')}")
+    lines += [LINE, f"🕊 {BOT_NAME}"]
+    return "\n".join(lines)
+
+
+# ---------- pasted lists ----------
+async def known_symbols(session, broker: str = "quotex"):
+    """-> (normalized-name -> symbol sorted longest first, symbol -> payout)"""
+    cache = _mk_cache.setdefault(broker, {"t": 0.0, "known": {}, "payout": {}, "names": {}})
+    if time.time() - cache["t"] > 300 or not cache["known"]:
+        allm = await feed.get_all_markets(session, broker)
+        norm = {re.sub(r"[^a-z0-9]", "", s.lower()): s for s in allm}
+        for sym, m in allm.items():                      # also match display names, e.g. "BITCOIN (OTC)"
+            dn = re.sub(r"[^a-z0-9]", "", str(m.get("display_name") or "").lower())
+            if len(dn) >= 4:
+                norm.setdefault(dn, sym)
+        cache["known"] = dict(sorted(norm.items(), key=lambda kv: -len(kv[0])))
+        cache["payout"] = {s: float(m.get("payout_percent") or DEFAULT_PAYOUT) for s, m in allm.items()}
+        cache["names"] = {sym: pretty_name(m) for sym, m in allm.items()}
+        cache["t"] = time.time()
+    return cache["known"], cache["payout"]
+
+
+TIME_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
+CALL_RE = re.compile(r"\b(call|buy|up|higher)\b|🟢|🔼|⬆|📈", re.I)
+PUT_RE = re.compile(r"\b(put|sell|down|lower)\b|🔴|🔽|⬇|📉", re.I)
+
+
+LIVE_WRAP_HOURS = int(os.getenv("LIVE_WRAP_HOURS", "6"))
+
+
+def parse_pasted(text: str, known: dict, payouts: dict, limit: int = 100, live: bool = False,
+                 broker: str = "quotex") -> list[Signal]:
+    """live=False: times are read as past-or-today (for checking).
+    live=True: times are upcoming; a time that already passed stays 'passed' unless the list wraps
+    past midnight (next occurrence within LIVE_WRAP_HOURS)."""
+    now_d = feed_to_display(now_feed())
+    out = []
+    for line in text.splitlines():
+        tm = TIME_RE.search(line)
+        if not tm:
+            continue
+        is_call, is_put = bool(CALL_RE.search(line)), bool(PUT_RE.search(line))
+        if is_call == is_put:       # neither or ambiguous
+            continue
+        rest = re.sub(r"[^a-z0-9]", "", (line[:tm.start()] + line[tm.end():]).lower())
+        sym = next((s for norm, s in known.items() if norm in rest), None)
+        if not sym:
+            continue
+        entry = now_d.replace(hour=int(tm.group(1)), minute=int(tm.group(2)), second=0, microsecond=0)
+        if live:
+            if entry < now_d - timedelta(seconds=30) and (entry + timedelta(days=1)) - now_d <= timedelta(hours=LIVE_WRAP_HOURS):
+                entry += timedelta(days=1)
+        elif entry - now_d > timedelta(hours=12):
+            entry -= timedelta(days=1)
+        out.append(Signal(sym, display_to_feed(entry).isoformat(), "CALL" if is_call else "PUT",
+                          payout=payouts.get(sym, DEFAULT_PAYOUT), name=_mk_cache.get(broker, {}).get("names", {}).get(sym, ""),
+                          broker=broker))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def chunks(text: str, size: int = 3900):
+    buf = ""
+    for line in text.split("\n"):
+        if len(buf) + len(line) + 1 > size:
+            yield buf
+            buf = ""
+        buf += line + "\n"
+    if buf.strip():
+        yield buf
