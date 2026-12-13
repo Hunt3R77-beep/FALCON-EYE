@@ -621,11 +621,16 @@ def no_pairs_message(open_m: dict, market: str, mp: float) -> str:
 async def generate_future(session, hours: int | None = None, max_pairs: int | None = None,
                           market: str = "both", pairs: list[str] | None = None, progress=None,
                           min_conf: float | None = None, minutes: int | None = None, window=None,
-                          min_payout: float | None = None, broker: str = "quotex"):
+                          min_payout: float | None = None, broker: str = "quotex",
+                          strategy_mode: str = "auto"):
     """pairs=None -> Auto (all eligible pairs, up to AUTO_MAX_PAIRS); otherwise only those pairs.
     Window: explicit (start, end) in FEED tz, else the next `minutes` (or `hours`) minutes."""
     hours = hours or FUTURE_HOURS
     max_pairs = max_pairs or AUTO_MAX_PAIRS
+    strategy_names = ("time", "trend", "meanrev")
+    if strategy_mode not in ("auto", *strategy_names):
+        raise ValueError(f"Unknown strategy mode: {strategy_mode}")
+    strategies = strategy_names if strategy_mode == "auto" else (strategy_mode,)
     rates = ((min_conf / 100,) if min_conf is not None
              else PATTERN_FILTER_RATES or (MIN_RATE,))
     open_m = await feed.get_open_markets(session, broker)
@@ -664,8 +669,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     cands, used = [], 0
     nohist = short = 0
     day_counts: list[int] = []
-    learning_profiles = {strategy: _learning_profile(broker, strategy)
-                         for strategy in ("time", "trend", "meanrev")}
+    learning_profiles = {strategy: _learning_profile(broker, strategy) for strategy in strategies}
 
     async def _load(pr):
         try:
@@ -687,7 +691,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
             # candidates by distinct-method agreement and historical direction
             # consistency; no positive-EV or minimum-OOS-trade gate is applied.
             slot_votes: dict[int, dict[str, dict[str, tuple[float, float, int]]]] = {}
-            for strategy in ("time", "trend", "meanrev"):
+            for strategy in strategies:
                 matrix = await asyncio.to_thread(_pattern_matrix, df, strategy)
                 for rate in rates:
                     sides = await asyncio.to_thread(future_pattern_sides, df, rate, strategy, matrix)
@@ -761,27 +765,19 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
         if current is None or candidate_rank > current_rank:
             unique_candidates[key] = candidate
     cands = list(unique_candidates.values())
-    cands.sort(key=lambda s: (-s.ta_votes, -s.filter_rate, -s.learner_rate, -s.learner_n, -s.model_score))
-    pools = ([[c for c in cands if c.pair.endswith("_otc")], [c for c in cands if not c.pair.endswith("_otc")]]
-             if market == "both" else [cands])
-    pools = [pl for pl in pools if pl]
-    pos, chosen = [0] * len(pools), []
+    cands.sort(key=lambda s: (-s.ta_votes, -s.filter_rate, -s.learner_rate,
+                              -s.learner_n, -s.model_score, s.entry, s.pair))
+    chosen = []
 
     def fits(c) -> bool:
         tc = datetime.fromisoformat(c.entry)
         return all(abs((tc - datetime.fromisoformat(x.entry)).total_seconds()) >= MIN_GAP_MIN * 60 for x in chosen)
 
-    while len(chosen) < MAX_LIST and any(pos[i] < len(pools[i]) for i in range(len(pools))):
-        for i, pool in enumerate(pools):
-            while pos[i] < len(pool):
-                c = pool[pos[i]]
-                pos[i] += 1
-                if fits(c):
-                    chosen.append(c)
-                    break
-            if len(chosen) >= MAX_LIST:
-                break
-    chosen.sort(key=lambda s: s.entry)
+    for candidate in cands:
+        if len(chosen) >= MAX_LIST:
+            break
+        if fits(candidate):
+            chosen.append(candidate)
 
     display_start = start if window else slots[0]
     display_end = end if window else slots[-1] + timedelta(minutes=1)
@@ -790,7 +786,8 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     lines = [f"▬▬ {BOT_NAME.upper()} FUTURE SIGNALS ▬▬", f"BROKER: {'POCKET OPTION' if broker == 'pocket_option' else 'QUOTEX'}", LINE,
              f"📅 - {w_start.strftime('%Y-%m-%d')}",
              f"⏱ {w_start.strftime('%H:%M')} - {w_end.strftime('%H:%M')} {tz_label()}",
-             f"🎯 AUTO FILTER SCAN: {', '.join(f'{x:.0%}' for x in rates)}",
+              f"🎯 STRATEGY: {'AUTO (AI) · ALL STRATEGIES' if strategy_mode == 'auto' else strategy_mode.upper()}",
+              f"🎯 AUTO FILTER SCAN: {', '.join(f'{x:.0%}' for x in rates)}",
              f"🔎 PAIR COVERAGE: {sum(not m['symbol'].endswith('_otc') for m in ranked)} REAL · "
              f"{sum(m['symbol'].endswith('_otc') for m in ranked)} OTC", LINE,
              "<pre>" + html.escape(f"{'PAIR':<13} {'PAY%':>4} {'MOD':<4} {'F':>2} {'AG':>4} {'TIME':>5} {'SIDE':<4} {'RES':<3}"),
@@ -822,7 +819,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     meta = {"window": [display_start.isoformat(), display_end.isoformat()],
             "conf": round(rates[0] * 100) if len(rates) == 1 else None,
             "filters": [round(x * 100) for x in rates], "market": market,
-            "ranking": "model_consensus", "stats": stat_lines}
+            "ranking": "model_consensus", "strategy_mode": strategy_mode, "stats": stat_lines}
     return "\n".join(lines), chosen, meta
 
 
@@ -1003,6 +1000,21 @@ def update_active(chat_id: int, sigs: list[Signal]) -> None:
     _record_learning(sigs)
     db[str(chat_id)] = c
     _write(db)
+
+
+def update_saved_list(chat_id: int, list_uid: str, sigs: list[Signal], **fields) -> bool:
+    """Update a particular saved list by its durable identity."""
+    db = _db()
+    c = _chat(db, chat_id)
+    for item in c["lists"]:
+        if item.get("list_uid") == list_uid:
+            item["signals"] = [asdict(x) for x in sigs]
+            item.update(fields)
+            _record_learning(sigs)
+            db[str(chat_id)] = c
+            _write(db)
+            return True
+    return False
 
 
 def mark_session_report_sent(chat_id: int, list_uid: str) -> None:
