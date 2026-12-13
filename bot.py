@@ -1680,11 +1680,6 @@ async def run_checker(message, chat_id: int, session) -> None:
 
 
 async def run_checker_for_broker(message, chat_id: int, session, broker: str) -> None:
-    if broker == "pocket_option":
-        po_history = await pocket_option_history_progress(session)
-        if not po_history.get("available") or po_history["ready"] < po_history["total"] or not po_history["total"]:
-            await message.reply_text(pocket_option_coming_soon(po_history))
-            return
     meta, sigs = signals.load_active(chat_id)
     if not sigs:
         await message.reply_text(
@@ -1753,11 +1748,6 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if data not in ("home", "noop", "chan", "chdis", "vipchannel") and not accounts.has_access(user.id):
         await q.answer(f"Subscription required. Contact {accounts.ADMIN_CONTACT}.", show_alert=True)
         return
-    if data == "cb:pocket_option":
-        po_history = await pocket_option_history_progress(session)
-        if not po_history.get("available") or po_history["ready"] < po_history["total"] or not po_history["total"]:
-            await q.answer(pocket_option_coming_soon(po_history), show_alert=True)
-            return
     if data == "postch":                              # post the active list to the connected channel
         meta, _ = signals.load_active(chat_id)
         acct = accounts.get(user.id)
@@ -2196,14 +2186,6 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Choose the broker first using /checker.")
         return
     checker_broker = checker_choice.get(chat_id, "quotex")
-    if checker_broker == "pocket_option":
-        po_history = await pocket_option_history_progress(session)
-        if not po_history.get("available") or po_history["ready"] < po_history["total"] or not po_history["total"]:
-            checker_choice.pop(chat_id, None)
-            awaiting_paste.discard(chat_id)
-            independent_paste.discard(chat_id)
-            await update.message.reply_text(pocket_option_coming_soon(po_history))
-            return
     preserve_active = chat_id in independent_paste and bool(signals.load_active(chat_id)[1])
     try:
         known, payouts = await signals.known_symbols(session, checker_broker)
