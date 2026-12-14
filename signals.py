@@ -1109,6 +1109,8 @@ async def check_signals(session, sigs: list[Signal], broker: str | None = None) 
     async def update_payouts(source, group):
         markets = await feed.get_all_markets(session, source)
         for signal in group:
+            if signal.result not in ACTIVE_RESULTS:      # settled: keep the payout frozen
+                continue
             market = markets.get(signal.pair)
             if market and market.get("payout_percent") is not None:
                 signal.payout = float(market["payout_percent"])
