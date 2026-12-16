@@ -25,6 +25,7 @@ LIVE_STICKERS = {
     "direct_win": os.getenv("LIVE_STICKER_DIRECT_WIN", "").strip(),
     "mtg_win": os.getenv("LIVE_STICKER_MTG_WIN", "").strip(),
     "lose": os.getenv("LIVE_STICKER_LOSE", "").strip(),
+    "wait_next": os.getenv("LIVE_STICKER_WAIT_NEXT", "").strip(),
 }
 
 
@@ -52,6 +53,8 @@ def create_session(user_id: int, channel_id: int, channel_title: str, sigs: list
         entry = datetime.fromisoformat(s.entry)
         items.append({"pair": s.pair, "name": s.name or s.pair, "side": s.side, "entry": s.entry,
                       "broker": getattr(s, "broker", "quotex"), "payout": s.payout,
+                      "strategy": getattr(s, "strategy", None), "ta_votes": getattr(s, "ta_votes", 0),
+                      "model_score": getattr(s, "model_score", 0.0),
                       "post_at": (entry - timedelta(seconds=LEAD_SECONDS)).isoformat(), "status": "pending",
                       "result": None})
     db[str(sid)] = {"id": sid, "user_id": user_id, "channel_id": channel_id,
@@ -203,7 +206,7 @@ def _price(value) -> str:
         return "—"
 
 
-def format_result(it: dict, sess: dict) -> str:
+def format_result(it: dict, sess: dict, mm_lines: list[str] | None = None) -> str:
     t = tally(sess)
     entry = signals.feed_to_display(datetime.fromisoformat(it["entry"]))
     icon, action, side = _side_details(it["side"])
@@ -221,8 +224,10 @@ def format_result(it: dict, sess: dict) -> str:
     if it.get("price_open") is not None or it.get("price_close") is not None:
         lines.append(f"PRICE    {_price(it.get('price_open'))} → {_price(it.get('price_close'))}")
     lines += [f"BROKER   {_broker_name(it)}", f"PAYOUT   {float(it.get('payout') or 0):.0f}%",
-              signals.LINE, f"📊 SESSION  {t['done']} settled · {t['wins']} wins · {t['losses']} losses",
-              f"🕊 {signals.BOT_NAME}"]
+              signals.LINE, f"📊 SESSION  {t['done']} settled · {t['wins']} wins · {t['losses']} losses"]
+    if mm_lines:
+        lines += [signals.LINE, "💰 FALCON MM · NEXT TRADE", *mm_lines]
+    lines.append(f"🕊 {signals.BOT_NAME}")
     return "\n".join(lines)
 
 

@@ -955,6 +955,63 @@ def live_preview_text(sigs: list, channel_title: str) -> tuple[str, int]:
     return "\n".join(lines)[:3900], len(ok)
 
 
+def matching_generated_list(user_id: int, sigs: list) -> dict | None:
+    """Find a saved generated list containing the live-session signals, to avoid double-counting PNL."""
+    keys = {(s.pair, s.entry, s.side.upper()) for s in sigs}
+    if not keys:
+        return None
+    matches = []
+    for saved in signals.list_saved(user_id):
+        if saved.get("origin") != "bot_generated" or not saved.get("list_uid"):
+            continue
+        saved_keys = {(x.get("pair"), x.get("entry"), str(x.get("side", "")).upper())
+                      for x in saved.get("signals", [])}
+        if keys.issubset(saved_keys):
+            matches.append(saved)
+    return min(matches, key=lambda item: len(item.get("signals", []))) if matches else None
+
+
+async def sync_live_pnl(sid: int, session) -> list[str]:
+    """Record live-session outcomes in the user's Falcon MM ledger and return next-stake guidance."""
+    sess = live.get(sid)
+    if not sess:
+        return []
+    user_id = int(sess["user_id"])
+    live_items = [item for item in sess.get("items", [])
+                  if item.get("status") in ("sent", "pending")]
+    live_signals = [signals.Signal(
+        item["pair"], item["entry"], item["side"], name=item.get("name", ""),
+        broker=item.get("broker", "quotex"), payout=float(item.get("payout") or signals.DEFAULT_PAYOUT),
+        result=item.get("result") or "PENDING") for item in live_items]
+    if not live_signals:
+        return []
+
+    meta = sess.get("meta") or {}
+    source_uid = meta.get("pnl_source_list_uid")
+    source = next((row for row in signals.list_saved(user_id)
+                   if source_uid and row.get("list_uid") == source_uid), None)
+    if source:
+        source_signals = [signals.Signal(**row) for row in source.get("signals", [])]
+        live_results = {(item["pair"], item["entry"], str(item["side"]).upper()): item
+                        for item in live_items}
+        for signal in source_signals:
+            linked = live_results.get((signal.pair, signal.entry, signal.side.upper()))
+            if linked and linked.get("result"):
+                signal.result = linked["result"]
+        signals.update_saved_list(user_id, source_uid, source_signals)
+        pnl.sync(user_id, int(source["id"]), source, source_signals)
+    else:
+        entries = sorted(datetime.fromisoformat(item.entry) for item in live_signals)
+        meta = {"id": -int(sid), "origin": "bot_generated", "list_uid": f"live-session-{sid}",
+                "window": [entries[0].isoformat(), (entries[-1] + timedelta(minutes=1)).isoformat()]}
+        pnl.sync(user_id, -int(sid), meta, live_signals)
+    try:
+        await pnl.refresh_all(user_id, session)
+    except Exception:
+        log.exception("Falcon MM refresh failed for live session %s", sid)
+    return pnl.next_trade_lines(user_id)
+
+
 def schedule_live(app, sid: int, idx: int) -> None:
     """Schedules the post AND (later) the result check for one signal."""
     it = live.item(sid, idx)
@@ -1087,6 +1144,7 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         live._save(db)
     live.set_result(sid, idx, code)
     sess = live.get(sid)
+    mm_lines = await sync_live_pnl(sid, context.application.bot_data["session"])
     try:
         result_sticker_key = {
             "WIN": "direct_win", "WIN1": "mtg_win", "TIE": "tie",
@@ -1099,7 +1157,7 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             except Exception:
                 log.exception("live result sticker failed for session %s signal %s", sid, idx)
         result_item = live.item(sid, idx)
-        caption = live.format_result(result_item, sess)
+        caption = live.format_result(result_item, sess, mm_lines)
         if ((sess.get("meta") or {}).get("message_mode") != "text" and result_candles is not None
                 and not result_candles[["open", "close"]].dropna().empty):
             try:
@@ -1112,6 +1170,12 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 await context.bot.send_message(sess["channel_id"], caption)
         else:
             await context.bot.send_message(sess["channel_id"], caption)
+        wait_sticker = live.LIVE_STICKERS.get("wait_next")
+        if wait_sticker and not live.session_complete(sid):
+            try:
+                await context.bot.send_sticker(sess["channel_id"], wait_sticker)
+            except Exception:
+                log.exception("live wait-for-next-signal sticker failed for session %s signal %s", sid, idx)
     except Exception as e:
         log.exception("live result post failed")
         try:
@@ -1915,6 +1979,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 return
             session_meta = dict(pv["meta"])
             session_meta["message_mode"] = pv["message_mode"]
+            source_list = matching_generated_list(user.id, ok)
+            if source_list:
+                session_meta["pnl_source_list_uid"] = source_list["list_uid"]
             live_preview.pop(chat_id, None)
             sid = live.create_session(user.id, acct["channel_id"], acct.get("channel_title") or "", ok, session_meta)
             for idx in range(len(ok)):
