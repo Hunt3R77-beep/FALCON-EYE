@@ -463,22 +463,12 @@ def admin_markup() -> InlineKeyboardMarkup:
         [btn("👥 Subscribers", "adm:subs", "primary"), btn("🆕 Recent Users", "adm:users", "primary")],
         [btn("➕ Grant Access", "adm:grant", "success"), btn("➖ Revoke Access", "adm:revoke", "danger")],
         [maintenance_button],
-        [btn("🔐 Broker locks", "adm:brokers", "primary")],
         [btn("📡 Feed / Socket Status", "adm:feed", "primary")],
         [btn("🩺 Diagnose Real Market", "adm:diag", "primary")],
         [btn("🔒 Toggle VIP-only", "adm:vip", "primary"), btn("📈 Backtest", "adm:bt", "primary")],
         [btn("Back to Home", "home", "danger")],
     ])
 
-BROKER_LOCKS = {"quotex": False, "pocket_option": False}
-
-def broker_locks_markup() -> InlineKeyboardMarkup:
-    rows = []
-    for key, label in (("quotex", "Quotex"), ("pocket_option", "Pocket Option")):
-        locked = BROKER_LOCKS[key]
-        rows.append([btn(f"{label}: {'Unlock' if locked else 'Lock'}", f"adm:broker:{key}", "danger" if not locked else "success")])
-    rows.append([btn("Back", "adm", "primary")])
-    return InlineKeyboardMarkup(rows)
 ADMIN_BACK = InlineKeyboardMarkup([[btn("Back", "adm", "primary")]])
 FEED_HEALTH_MARKUP = InlineKeyboardMarkup([
     [btn("📥 Build Quotex Candle Store", "adm:qfetch", "primary")],
@@ -1906,13 +1896,6 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show(q, pnl.home_text(user.id), PNL_MARKUP)
     elif data == "adm":
         await show(q, admin_text(), admin_markup())
-    elif data == "adm:brokers":
-        await show(q, "🔐 BROKER ACCESS\n" + LINE + "\nLock a broker to prevent regular users from generating or checking signals with it.", broker_locks_markup())
-    elif data.startswith("adm:broker:"):
-        key = data.split(":")[-1]
-        if key in BROKER_LOCKS:
-            BROKER_LOCKS[key] = not BROKER_LOCKS[key]
-        await show(q, "🔐 BROKER ACCESS\n" + LINE, broker_locks_markup())
     elif data in ("adm:maintenance_on", "adm:maintenance_off"):
         enabled = data == "adm:maintenance_on"
         accounts.set_maintenance_mode(enabled)
