@@ -12,7 +12,8 @@ from PIL import Image, ImageDraw, ImageFont
 import signals
 
 
-W, H = 2000, 1125
+SCALE = 2
+W, H = 2000 * SCALE, 1125 * SCALE
 BG = "#07101f"
 PANEL = "#101c31"
 CHART = "#07101f"
@@ -42,6 +43,46 @@ def _price(value: float) -> str:
     return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
+def _scaled_font(size: int, bold: bool = False):
+    return _font(size * SCALE, bold)
+
+
+class _ScaledDraw:
+    """PIL drawing adapter for coordinates authored at the logical resolution."""
+    def __init__(self, draw, scale: int):
+        self._draw = draw
+        self._scale = scale
+
+    def _xy(self, value):
+        if isinstance(value, (tuple, list)):
+            return tuple(v * self._scale if isinstance(v, (int, float)) else v for v in value)
+        return value
+
+    def __getattr__(self, name):
+        attr = getattr(self._draw, name)
+        if name == "textbbox":
+            return lambda xy, *a, **kw: tuple(v // self._scale for v in attr(self._xy(xy), *a, **kw))
+        return attr
+
+    def text(self, xy, text, **kwargs):
+        anchor = kwargs.get("anchor")
+        # PIL applies anchor offsets itself after receiving scaled coordinates.
+        self._draw.text(self._xy(xy), text, **kwargs)
+
+    def line(self, xy, fill=None, width=0, **kwargs):
+        self._draw.line(self._xy(xy), fill=fill, width=max(1, width * self._scale), **kwargs)
+
+    def rounded_rectangle(self, xy, radius=0, fill=None, outline=None, width=1):
+        self._draw.rounded_rectangle(self._xy(xy), radius=radius * self._scale, fill=fill,
+                                     outline=outline, width=max(1, width * self._scale))
+
+    def rectangle(self, xy, fill=None, outline=None, width=1):
+        self._draw.rectangle(self._xy(xy), fill=fill, outline=outline, width=max(1, width * self._scale))
+
+    def polygon(self, xy, fill=None, outline=None):
+        self._draw.polygon([self._xy(p) for p in xy], fill=fill, outline=outline)
+
+
 def render_signal_chart(df: pd.DataFrame, item: dict, session: dict, result: bool = False) -> BytesIO:
     """Render a branded split-panel live signal card inspired by the supplied reference."""
     full_data = df.dropna(subset=["open", "close"]).copy()
@@ -59,9 +100,10 @@ def render_signal_chart(df: pd.DataFrame, item: dict, session: dict, result: boo
     else:
         target_indexes = [i for i, stamp in enumerate(full_data.index) if pd.Timestamp(stamp) < target_time]
     target_i = target_indexes[-1] if target_indexes else len(full_data) - 1
-    left_i = max(0, target_i - 27)
-    right_i = min(len(full_data), left_i + 55)
-    left_i = max(0, right_i - 55)
+    visible_candles = 36
+    left_i = max(0, target_i - visible_candles // 2)
+    right_i = min(len(full_data), left_i + visible_candles)
+    left_i = max(0, right_i - visible_candles)
     data = full_data.iloc[left_i:right_i].copy()
     if data.empty:
         raise ValueError("No candles around the signal time")
@@ -75,18 +117,21 @@ def render_signal_chart(df: pd.DataFrame, item: dict, session: dict, result: boo
     highs = pd.concat([highs, bodies_high], axis=1).max(axis=1)
     lo, hi = float(lows.min()), float(highs.max())
     span = max(hi - lo, abs(hi) * 0.00001, 1e-8)
-    lo -= span * 0.12
-    hi += span * 0.12
+    lo -= span * 0.06
+    hi += span * 0.06
 
     image = Image.new("RGB", (W, H), BG)
-    d = ImageDraw.Draw(image)
-    f_brand = _font(38, True)
-    f_title = _font(32, True)
-    f_sub = _font(23)
-    f_section = _font(21, True)
-    f_body = _font(25, True)
-    f_small = _font(18)
-    f_direction = _font(34, True)
+    f_brand = _scaled_font(38, True)
+    f_title = _scaled_font(32, True)
+    f_sub = _scaled_font(23)
+    f_section = _scaled_font(21, True)
+    f_body = _scaled_font(25, True)
+    f_small = _scaled_font(18)
+    f_direction = _scaled_font(34, True)
+
+    # Keep the layout authored in 2000x1125 logical coordinates while drawing
+    # at double resolution for crisp Telegram image scaling.
+    d = _ScaledDraw(ImageDraw.Draw(image), SCALE)
 
     side = str(item.get("side", "CALL")).upper()
     accent = TEAL if side == "CALL" else PINK
@@ -173,7 +218,7 @@ def render_signal_chart(df: pd.DataFrame, item: dict, session: dict, result: boo
     d.text((center_x + 90, 1043), "SELL", font=f_small, fill=MUTED, anchor="mt")
 
     # Chart area and price scale.
-    plot_left, plot_right, plot_top, plot_bottom = 650, 1850, 92, 1015
+    plot_left, plot_right, plot_top, plot_bottom = 650, 1815, 92, 1015
     for i in range(6):
         y = plot_top + (plot_bottom - plot_top) * i / 5
         value = hi - (hi - lo) * i / 5
@@ -211,7 +256,7 @@ def render_signal_chart(df: pd.DataFrame, item: dict, session: dict, result: boo
 
     watermark = "FALCON EYE"
     d.text(((plot_left + plot_right) // 2, (plot_top + plot_bottom) // 2), watermark,
-           font=_font(108, True), fill="#111d32", anchor="mm")
+           font=_scaled_font(108, True), fill="#111d32", anchor="mm")
     for i, (open_price, close_price, high, low) in enumerate(zip(opens, closes, highs, lows)):
         x = plot_left + (i + .5) * step
         color = TEAL if close_price >= open_price else PINK
@@ -263,6 +308,6 @@ def render_signal_chart(df: pd.DataFrame, item: dict, session: dict, result: boo
            font=f_small, fill=MUTED, anchor="rt")
 
     output = BytesIO()
-    image.save(output, format="PNG", optimize=True)
+    image.save(output, format="PNG", optimize=True, dpi=(192, 192))
     output.seek(0)
     return output
