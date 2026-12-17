@@ -92,7 +92,7 @@ def save_store(pair: str, df: pd.DataFrame, data_dir: str | None = None) -> int:
     """Merge new candles into the stored file (dedupe by time). Returns total stored candles."""
     target_dir = data_dir or DATA_DIR
     os.makedirs(target_dir, exist_ok=True)
-    cols = [c for c in ("open", "close", "dir", "payout") if c in df.columns]
+    cols = [c for c in ("open", "high", "low", "close", "dir", "payout") if c in df.columns]
     new = df[cols].copy()
     if "payout" not in new:
         new["payout"] = np.nan
@@ -599,10 +599,32 @@ async def _fetch(args) -> None:
     print(f"Done. Data in ./{DATA_DIR}. Run this daily to build a longer history.")
 
 
+async def _fetch_pattern_data(args) -> None:
+    import aiohttp
+    import signals
+    async with aiohttp.ClientSession() as session:
+        allm = await feed.get_all_markets(session, args.broker)
+        pairs = _select_for_fetch(args, allm)
+        semaphore = asyncio.Semaphore(8)
+        async def one(pair):
+            async with semaphore:
+                try:
+                    df = await signals.load_history(session, pair, 14, args.broker, full_refresh=True)
+                    return pair, save_store(pair, df) if df is not None else 0
+                except Exception as exc:
+                    return pair, f"failed ({exc})"
+        results = await asyncio.gather(*(one(pair) for pair in pairs))
+    print(f"Fetched 14-day history for {len(pairs)} eligible pairs")
+    for pair, result in results:
+        print(f"{pair}: {result} candles")
+
+
 def _run(args) -> None:
     global DATA_DIR
     DATA_DIR = PO_DATA_DIR if args.broker == "pocket_option" else storage.directory_path("BT_DATA_DIR", "bt_data")
-    if args.fetch:
+    if args.fetch and args.cmd == "pattern-backtest":
+        asyncio.run(_fetch_pattern_data(args))
+    elif args.fetch:
         asyncio.run(_fetch(args))
     pairs = local_pairs()
     if args.pairs and args.pairs.upper() != "ALL":
@@ -610,6 +632,25 @@ def _run(args) -> None:
     pairs = pick_market(pairs, args.market)
     dfs = {p: load_store(p) for p in pairs}
     dfs = {p: d for p, d in dfs.items() if d is not None and len(d) > 500}
+    if args.cmd == "pattern-backtest":
+        import signals
+        strategies = ("time", "trend", "meanrev", "stoch", "cci", "adx")
+        rows = []
+        for pair, df in dfs.items():
+            days = signals.history_days(df)
+            for strategy in strategies:
+                for train_days in range(5, 15):
+                    if days <= train_days:
+                        rows.append((pair, strategy, train_days, 0, None, "insufficient history"))
+                        continue
+                    score = signals.rolling_same_minute_backtest(df, strategy, train_days)
+                    rows.append((pair, strategy, train_days, score["trades"], score["win_rate"], "ok"))
+        print(f"Same-minute rolling pattern backtest · {len(dfs)} pairs · strategies={len(strategies)} · train windows=5–14 days")
+        print("Pair          Strategy  Train  Trades  WinRate  Status")
+        for pair, strategy, train, n, rate, status in rows:
+            rate_text = f"{rate:.1%}" if rate is not None else "n/a"
+            print(f"{pair:<13} {strategy:<8} {train:>5} {n:>7} {rate_text:>8}  {status}")
+        return
     if not dfs:
         sys.exit("No stored data. Run:  python backtest.py fetch --market otc")
     names = tuple(STRATEGIES) if args.strategy == "all" else tuple(args.strategy.split(","))
@@ -645,6 +686,9 @@ def main(argv=None) -> None:
     r.add_argument("--trades-out", default="")
     r.add_argument("--fetch", action="store_true", help="fetch before running")
     r.add_argument("--days", type=int, default=8)
+    pr = sub.add_parser("pattern-backtest", parents=[common], help="rolling same-minute evaluation over 5–14 day training windows")
+    pr.add_argument("--fetch", action="store_true", help="fetch before running")
+    pr.add_argument("--days", type=int, default=14, help="fixed 14-day fetch is used for this report")
     args = ap.parse_args(argv)
     if args.cmd == "import-po":
         pairs, candles = import_pocket_option_export(args.file)

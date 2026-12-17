@@ -258,7 +258,7 @@ def future_pattern_sides(df: pd.DataFrame | None, min_rate: float = MIN_RATE,
         return {}
     counts = matrix.notna().sum()
     ups = matrix.eq(1).sum()
-    min_obs = _minimum_pattern_observations(days, strategy)
+    min_obs = max(3, min(PATTERN_MIN_OBS, (days + 1) // (2 if strategy == "time" else 4)))
     sides = {}
     for minute in matrix.columns[counts >= min_obs]:
         rate = ups[minute] / counts[minute]
@@ -267,6 +267,40 @@ def future_pattern_sides(df: pd.DataFrame | None, min_rate: float = MIN_RATE,
         elif rate <= 1 - min_rate:
             sides[int(minute)] = "PUT"
     return sides
+
+
+def rolling_same_minute_backtest(df: pd.DataFrame, strategy: str, train_days: int,
+                                 min_rate: float = MIN_RATE) -> dict:
+    """Walk-forward score signals using only preceding N calendar days, same minute."""
+    matrix = _pattern_matrix(df, strategy)
+    actual = df["dir"].astype(int)
+    if strategy != "time":
+        actual = _strategy_entry_signals(df, strategy)
+    wins = losses = ties = 0
+    for i in range(train_days, len(matrix)):
+        train = matrix.iloc[i-train_days:i]
+        counts = train.notna().sum()
+        rates = train.eq(1).sum().div(counts.where(counts != 0))
+        min_obs = max(3, min(PATTERN_MIN_OBS, (train_days + 1) // (2 if strategy == "time" else 4)))
+        call = (counts >= min_obs) & (rates >= min_rate)
+        put = (counts >= min_obs) & (rates <= 1 - min_rate)
+        date = matrix.index[i]
+        day_mask = df.index.normalize() == date
+        for ts, direction in actual.loc[day_mask & (actual != 0)].items():
+            minute = ts.hour * 60 + ts.minute
+            if minute not in matrix.columns or counts.get(minute, 0) < min_obs:
+                continue
+            if call.get(minute, False):
+                predicted = 1
+            elif put.get(minute, False):
+                predicted = -1
+            else:
+                continue
+            if predicted == direction: wins += 1
+            else: losses += 1
+    n = wins + losses
+    return {"trades": n, "wins": wins, "losses": losses,
+            "win_rate": wins / n if n else None}
 
 
 def walk_forward_ev_profile(df: pd.DataFrame | None, min_rate: float, payout: float,
@@ -671,6 +705,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     cands, used = [], 0
     nohist = short = 0
     day_counts: list[int] = []
+    strat_diag = {s: {"raw": 0, "slots": 0, "votes": 0} for s in strategies if s in ("stoch", "cci", "adx")}
     learning_profiles = {strategy: _learning_profile(broker, strategy) for strategy in strategies}
 
     async def _load(pr):
@@ -695,8 +730,12 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
             slot_votes: dict[int, dict[str, dict[str, tuple[float, float, int]]]] = {}
             for strategy in strategies:
                 matrix = await asyncio.to_thread(_pattern_matrix, df, strategy)
+                if strategy in strat_diag:
+                    strat_diag[strategy]["raw"] += int(matrix.notna().sum().sum())
                 for rate in rates:
                     sides = await asyncio.to_thread(future_pattern_sides, df, rate, strategy, matrix)
+                    if strategy in strat_diag:
+                        strat_diag[strategy]["slots"] = max(strat_diag[strategy]["slots"], len(sides))
                     for minute, side in sides.items():
                         column = matrix.get(minute)
                         observations = column.dropna() if column is not None else pd.Series(dtype=float)
@@ -705,6 +744,8 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                         wanted = 1 if side == "CALL" else -1
                         consistency = float((observations == wanted).mean())
                         votes = slot_votes.setdefault(minute, {}).setdefault(side, {})
+                        if strategy in strat_diag:
+                            strat_diag[strategy]["votes"] += 1
                         previous = votes.get(strategy)
                         vote = (rate, consistency, len(observations))
                         if previous is None or (rate, consistency) > (previous[0], previous[1]):
@@ -815,6 +856,10 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
             lines.append(f"ℹ️ {nohist} pair(s) returned no history data from the feed.")
         if short:
             lines.append(f"ℹ️ {short} pair(s) have under {MIN_HISTORY_DAYS} trading days of history (typical: {med}).")
+    if strat_diag:
+        lines.append("Indicator diagnostics · raw triggers / qualified minute slots / future-slot votes:")
+        for strategy, counts in strat_diag.items():
+            lines.append(f"{strategy.upper()}: {counts['raw']} / {counts['slots']} / {counts['votes']}")
     lines.append(LINE)
     stat_lines = [f"📊 {used} pairs · {len(cands)} pattern candidates before spacing"]
     lines += ["⚠️ PLACE TRADE AT EXACT 00 SECONDS!", f"🕊 {BOT_NAME}"]
