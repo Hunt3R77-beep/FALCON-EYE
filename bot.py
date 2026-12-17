@@ -283,7 +283,6 @@ def summary_markup(chat_id: int) -> InlineKeyboardMarkup:
 
 awaiting_paste: set[int] = set()
 checker_choice: dict[int, str] = {}
-pending_quality: dict[int, dict] = {}
 independent_paste: set[int] = set()
 history_update_lock = asyncio.Lock()
 
@@ -315,8 +314,8 @@ STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
     [btn("🤖 Auto (AI) · All Strategies", "strat:auto", "success")],
     [btn("🕒 Time of Day", "strat:time", "primary"), btn("📈 Trend", "strat:trend", "primary")],
     [btn("↩️ Mean Reversion", "strat:meanrev", "primary")],
-    [btn("📉 Stochastic Reversal", "strat:stoch", "primary"), btn("📊 CCI Reversal", "strat:cci", "primary")],
-    [btn("📈 ADX Trend Strength", "strat:adx", "primary")],
+    [btn("📊 RSI", "strat:rsi", "primary"), btn("📈 EMA Cross", "strat:ema", "primary")],
+    [btn("🕯 Candle Streak", "strat:streak", "primary")],
     [btn("Back to Market", "strategyback", "danger")],
 ])
 
@@ -346,8 +345,8 @@ def step2_text(st: dict) -> str:
 
 def strategy_label(mode: str) -> str:
     return {"auto": "AUTO (AI) · ALL STRATEGIES", "time": "TIME OF DAY",
-            "trend": "TREND", "meanrev": "MEAN REVERSION", "stoch": "STOCHASTIC REVERSAL",
-            "cci": "CCI REVERSAL", "adx": "ADX TREND STRENGTH"}.get(mode, "AUTO (AI)")
+            "trend": "TREND", "meanrev": "MEAN REVERSION", "rsi": "RSI",
+            "ema": "EMA CROSS", "streak": "CANDLE STREAK"}.get(mode, "AUTO (AI)")
 
 
 def strategy_text(st: dict) -> str:
@@ -1593,25 +1592,21 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
                                                          minutes=minutes, window=window, min_payout=min_payout,
                                                          broker=broker, strategy_mode=strategy_mode)
         if sigs:
-            raw_sigs = list(sigs)
-            accepted, rejected, quality_scores = await quality_filter_signals(
-                session, raw_sigs, meta or {}, (5, 7, 14))
-            sigs = accepted
-            text = format_quality_report(text, accepted, rejected, quality_scores)
             owner_id = owner_id or chat_id
             owner_name = accounts.get(owner_id).get("name") or str(owner_id)
             list_meta = dict(meta or {}, text=text, origin="bot_generated", owner_id=owner_id,
                              owner_name=owner_name, list_uid=f"future-{chat_id}-{uuid.uuid4().hex}")
-            list_meta.update(quality_tested=True, quality_train_windows=[5, 7, 14],
-                             quality_accepted=len(accepted), quality_rejected=len(rejected),
-                             quality_raw_signals=[s.__dict__.copy() for s in raw_sigs])
-            if sigs:
-                signals.save_list(chat_id, sigs, list_meta, activate=True)
-            else:
-                list_meta["signals"] = []
-                signals.save_list(chat_id, [], list_meta, activate=False)
-            if AUTO_RESULTS_GROUP_ID is not None and application is not None and application.job_queue:
-                schedule_auto_results(application, chat_id, list_meta)
+            signals.save_list(chat_id, sigs, list_meta)
+            if AUTO_RESULTS_GROUP_ID is not None and application is not None:
+                group_post_text = (f"📥 <b>NEW FUTURE SIGNAL LIST</b>\n"
+                                   f"👤 {html.escape(str(owner_name))} · ID <code>{owner_id}</code>\n\n" + text)
+                try:
+                    for part in signals.chunks(group_post_text):
+                        await application.bot.send_message(AUTO_RESULTS_GROUP_ID, part, parse_mode="HTML")
+                except Exception:
+                    log.exception("Generated signal group post failed for %s", list_meta["list_uid"])
+                if application.job_queue:
+                    schedule_auto_results(application, chat_id, list_meta)
     except Exception as e:
         log.exception("future failed")
         await status.edit_text(f"Couldn't build the list: {e}")
@@ -1631,90 +1626,6 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
                                  parse_mode="HTML")
 
 
-async def quality_filter_signals(session, candidates, meta, train_windows):
-    """Evaluate each proposed signal at its same minute using prior rolling days only."""
-    strategy_alias = {"time": "time", "trend": "trend", "meanrev": "meanrev",
-                      "stoch": "stoch", "cci": "cci", "adx": "adx"}
-    accepted, rejected, scores = [], [], {}
-    cache = {}
-    for sig in candidates:
-        key = (sig.broker or meta.get("broker", "quotex"), sig.pair)
-        if key not in cache:
-            cache[key] = await signals.load_history(session, sig.pair, 30, key[0])
-        df = cache[key]
-        passed, details = True, []
-        strategy = strategy_alias.get(sig.strategy, "time")
-        for days in train_windows:
-            if df is None or signals.history_days(df) <= days:
-                passed = False
-                details.append(f"{days}d: insufficient history")
-                continue
-            score = signals.rolling_same_minute_backtest(df, strategy, days)
-            rate = score["win_rate"]
-            details.append(f"{days}d: {score['wins']}/{score['trades']} wins" if rate is not None
-                           else f"{days}d: no qualifying trades")
-            # Require at least 3 historical trades and payout-aware break-even rate.
-            break_even = 1 / (1 + float(sig.payout or 85) / 100)
-            if score["trades"] < 3 or rate is None or rate < break_even:
-                passed = False
-        scores[(sig.pair, sig.entry, sig.side)] = details
-        (accepted if passed else rejected).append(sig)
-    return accepted, rejected, scores
-
-
-async def finalize_quality_list(q, chat_id, candidates, meta, accepted, rejected, scores):
-    pending_quality.pop(chat_id, None)
-    list_uid = meta.get("list_uid")
-    lines = ["🧪 SIGNAL QUALITY BACKTEST", LINE,
-             f"✅ ACCEPTED: {len(accepted)}", f"❌ REJECTED: {len(rejected)}"]
-    for label, items in (("ACCEPTED", accepted), ("REJECTED", rejected)):
-        lines.extend(["", f"{label}:"])
-        if not items:
-            lines.append("None")
-        for sig in items:
-            key = (sig.pair, sig.entry, sig.side)
-            detail = "; ".join(scores.get(key, ["backtest skipped"]))
-            lines.append(f"{sig.entry[11:16]} {sig.pair} {sig.side} · {detail}")
-    if not accepted:
-        signals.update_saved_list(chat_id, list_uid, [], quality_pending=False,
-                                  quality_tested=True, quality_accepted=0,
-                                  quality_rejected=len(rejected),
-                                  quality_raw_signals=[s.__dict__.copy() for s in candidates])
-        c = signals._chat(signals._db(), chat_id)
-        c["active"] = None
-        signals._write({**signals._db(), str(chat_id): c})
-        await q.message.reply_text("\n".join(lines)[:3900])
-        return
-    meta.update(quality_pending=False, quality_tested=True,
-                quality_accepted=len(accepted), quality_rejected=len(rejected),
-                quality_train_windows=sorted({int(x.split('d:')[0]) for values in scores.values() for x in values if 'd:' in x}))
-    signals.update_saved_list(chat_id, list_uid, accepted, quality_pending=False,
-                              quality_tested=True, quality_accepted=len(accepted),
-                              quality_rejected=len(rejected), quality_raw_signals=[s.__dict__.copy() for s in candidates])
-    entry = next((x for x in signals._chat(signals._db(), chat_id)["lists"] if x.get("list_uid") == list_uid), None)
-    if entry:
-        signals.set_active(chat_id, entry["id"])
-    rows = [f"✅ ACCEPTED SIGNALS ({len(accepted)})", LINE]
-    rows += [f"{s.entry[11:16]} {s.pair} {s.side}" for s in accepted]
-    rows += ["", f"❌ REJECTED ({len(rejected)})"]
-    rows += [f"{s.entry[11:16]} {s.pair} {s.side}" for s in rejected] or ["None"]
-    rows.append("\nOnly accepted signals are active in Signal Checker.")
-    await q.message.reply_text("\n".join(rows)[:3900], reply_markup=result_markup(chat_id, True))
-
-
-def format_quality_report(base_text, accepted, rejected, scores):
-    lines = ["", "🧪 HISTORICAL QUALITY · rolling same-minute checks (5 / 7 / 14 days)",
-             f"✅ ACCEPTED ({len(accepted)})"]
-    for sig in accepted:
-        detail = "; ".join(scores.get((sig.pair, sig.entry, sig.side), []))
-        lines.append(f"{sig.entry[11:16]} {sig.pair} {sig.side} · {detail}")
-    lines.append(f"❌ REJECTED ({len(rejected)})")
-    for sig in rejected:
-        detail = "; ".join(scores.get((sig.pair, sig.entry, sig.side), []))
-        lines.append(f"{sig.entry[11:16]} {sig.pair} {sig.side} · {detail}")
-    if not accepted:
-        lines.append("No candidates passed all three historical checks.")
-    return base_text + "\n" + "\n".join(lines)
 
 
 def schedule_auto_results(application, chat_id: int, meta: dict, attempt: int = 0,
@@ -1752,7 +1663,7 @@ async def auto_results_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception:
         log.exception("Automatic result check failed for list %s", list_uid)
     settled = {"WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE"}
-    if any(item.result not in settled for item in sigs) and attempt < 10:
+    if any(item.result not in settled for item in sigs):
         schedule_auto_results(context.application, chat_id, meta, attempt + 1, delay=30)
         return
     owner_id = meta.get("owner_id", chat_id)
@@ -2190,7 +2101,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                    STEP_MARKET_MARKUP)
     elif data.startswith("strat:"):
         strategy = data.split(":", 1)[1]
-        if not st or strategy not in ("auto", "time", "trend", "meanrev", "stoch", "cci", "adx"):
+        if not st or strategy not in ("auto", "time", "trend", "meanrev", "rsi", "ema", "streak"):
             await q.answer("Unknown strategy", show_alert=True)
             return
         st["strategy"] = strategy
@@ -2489,7 +2400,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|strat:(auto|time|trend|meanrev|stoch|cci|adx)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|strat:(auto|time|trend|meanrev|rsi|ema|streak)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
