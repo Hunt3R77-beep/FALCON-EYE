@@ -249,6 +249,49 @@ def sig_meanrev(df: pd.DataFrame, period: int = 14, lo: float = 30, hi: float = 
     return out
 
 
+def sig_stoch(df: pd.DataFrame, period: int = 14, smooth: int = 3,
+              lo: float = 20, hi: float = 80) -> pd.Series:
+    low = df["low"].rolling(period).min()
+    high = df["high"].rolling(period).max()
+    k = 100 * (df["close"] - low) / (high - low).replace(0, np.nan)
+    k = k.rolling(smooth).mean()
+    out = pd.Series(0, index=df.index)
+    out[(k.shift(1) < lo) & (k >= lo)] = 1
+    out[(k.shift(1) > hi) & (k <= hi)] = -1
+    out.iloc[:period * 3] = 0
+    return out
+
+
+def sig_cci(df: pd.DataFrame, period: int = 20, extreme: float = 100) -> pd.Series:
+    typical = (df["high"] + df["low"] + df["close"]) / 3
+    mean = typical.rolling(period).mean()
+    mad = typical.rolling(period).apply(lambda x: np.mean(np.abs(x - np.mean(x))), raw=True)
+    cci = (typical - mean) / (0.015 * mad.replace(0, np.nan))
+    out = pd.Series(0, index=df.index)
+    out[(cci.shift(1) < -extreme) & (cci >= -extreme)] = 1
+    out[(cci.shift(1) > extreme) & (cci <= extreme)] = -1
+    out.iloc[:period * 3] = 0
+    return out
+
+
+def sig_adx(df: pd.DataFrame, period: int = 14, threshold: float = 20) -> pd.Series:
+    up = df["high"].diff()
+    down = -df["low"].diff()
+    plus_dm = up.where((up > down) & (up > 0), 0.0)
+    minus_dm = down.where((down > up) & (down > 0), 0.0)
+    tr = pd.concat([df["high"] - df["low"], (df["high"] - df["close"].shift()).abs(), (df["low"] - df["close"].shift()).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
+    plus_di = 100 * plus_dm.ewm(alpha=1/period, min_periods=period, adjust=False).mean() / atr.replace(0, np.nan)
+    minus_di = 100 * minus_dm.ewm(alpha=1/period, min_periods=period, adjust=False).mean() / atr.replace(0, np.nan)
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+    adx = dx.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
+    out = pd.Series(0, index=df.index)
+    out[(adx >= threshold) & (plus_di > minus_di)] = 1
+    out[(adx >= threshold) & (minus_di > plus_di)] = -1
+    out.iloc[:period * 3] = 0
+    return out
+
+
 def sig_bollinger(df: pd.DataFrame, period: int = 20, width: float = 2.0) -> pd.Series:
     close = df["close"]
     middle = close.rolling(period).mean()

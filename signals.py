@@ -213,7 +213,9 @@ def find_patterns(df: pd.DataFrame | None, min_rate: float = MIN_RATE):
 def _strategy_entry_signals(df: pd.DataFrame, strategy: str) -> pd.Series:
     """Return causal strategy directions indexed by their next-candle entry time."""
     import backtest
-    raw = backtest.sig_trend(df) if strategy == "trend" else backtest.sig_meanrev(df)
+    signal_functions = {"trend": backtest.sig_trend, "meanrev": backtest.sig_meanrev,
+                        "stoch": backtest.sig_stoch, "cci": backtest.sig_cci, "adx": backtest.sig_adx}
+    raw = signal_functions[strategy](df)
     if CANDLE_TIME_IS_OPEN:
         entry_signals = raw.shift(1).fillna(0).astype(int)
         contiguous = df.index.to_series().diff().dt.total_seconds().eq(60)
@@ -627,7 +629,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     Window: explicit (start, end) in FEED tz, else the next `minutes` (or `hours`) minutes."""
     hours = hours or FUTURE_HOURS
     max_pairs = max_pairs or AUTO_MAX_PAIRS
-    strategy_names = ("time", "trend", "meanrev")
+    strategy_names = ("time", "trend", "meanrev", "stoch", "cci", "adx")
     if strategy_mode not in ("auto", *strategy_names):
         raise ValueError(f"Unknown strategy mode: {strategy_mode}")
     strategies = strategy_names if strategy_mode == "auto" else (strategy_mode,)
@@ -792,12 +794,12 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
              f"{sum(m['symbol'].endswith('_otc') for m in ranked)} OTC", LINE,
              "<pre>" + html.escape(f"{'PAIR':<13} {'PAY%':>4} {'MOD':<4} {'F':>2} {'AG':>4} {'TIME':>5} {'SIDE':<4} {'RES':<3}"),
              ]
-    lines += ["F = pattern filter · AG = agreeing model families / 3 · codes: TOD, TRND, MR.",
+    lines += ["F = pattern filter · AG = agreeing model families / 6 · codes: TOD, TRND, MR, STO, CCI, ADX.",
               "Agreement is a ranking signal, not a tested win rate or profitability claim."]
     for sg in chosen:
         t = feed_to_display(datetime.fromisoformat(sg.entry)).strftime("%H:%M")
         label = (sg.name or sg.pair).upper().replace(" (OTC)", " OTC")[:13]
-        model = {"time": "TOD", "trend": "TRND", "meanrev": "MR"}.get(sg.strategy, sg.strategy[:4].upper())
+        model = {"time": "TOD", "trend": "TRND", "meanrev": "MR", "stoch": "STO", "cci": "CCI", "adx": "ADX"}.get(sg.strategy, sg.strategy[:4].upper())
         agreement = f"{sg.ta_votes}/3"
         result = ICONS[sg.result]
         row = f"{label:<13} {sg.payout:>3.0f}% {model:<4} {sg.filter_rate * 100:>2.0f} {agreement:>4} {t:>5} {sg.side:<4} {result:<3}"
@@ -1168,7 +1170,7 @@ def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | l
         for sg in sorted(items, key=lambda x: x.entry):
             t = feed_to_display(datetime.fromisoformat(sg.entry)).strftime("%H:%M")
             pair_label = (sg.name or sg.pair).upper().replace(" (OTC)", " OTC")[:13]
-            model = {"time": "TOD", "trend": "TRND", "meanrev": "MR"}.get(sg.strategy, sg.strategy[:4].upper())
+            model = {"time": "TOD", "trend": "TRND", "meanrev": "MR", "stoch": "STO", "cci": "CCI", "adx": "ADX"}.get(sg.strategy, sg.strategy[:4].upper())
             filter_text = f"{sg.filter_rate * 100:.0f}" if sg.filter_rate else "-"
             agreement = f"{sg.ta_votes}/3" if sg.ta_votes else "-"
             result = ICONS[sg.result]

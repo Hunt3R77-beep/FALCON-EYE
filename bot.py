@@ -314,6 +314,8 @@ STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
     [btn("🤖 Auto (AI) · All Strategies", "strat:auto", "success")],
     [btn("🕒 Time of Day", "strat:time", "primary"), btn("📈 Trend", "strat:trend", "primary")],
     [btn("↩️ Mean Reversion", "strat:meanrev", "primary")],
+    [btn("📉 Stochastic Reversal", "strat:stoch", "primary"), btn("📊 CCI Reversal", "strat:cci", "primary")],
+    [btn("📈 ADX Trend Strength", "strat:adx", "primary")],
     [btn("Back to Market", "strategyback", "danger")],
 ])
 
@@ -343,14 +345,15 @@ def step2_text(st: dict) -> str:
 
 def strategy_label(mode: str) -> str:
     return {"auto": "AUTO (AI) · ALL STRATEGIES", "time": "TIME OF DAY",
-            "trend": "TREND", "meanrev": "MEAN REVERSION"}.get(mode, "AUTO (AI)")
+            "trend": "TREND", "meanrev": "MEAN REVERSION", "stoch": "STOCHASTIC REVERSAL",
+            "cci": "CCI REVERSAL", "adx": "ADX TREND STRENGTH"}.get(mode, "AUTO (AI)")
 
 
 def strategy_text(st: dict) -> str:
     return ("▬▬ STRATEGY SELECTION ▬▬\n" + LINE + "\n"
             f"🌐 MARKET: {mlabel(st['market'])}\n"
             f"🎯 PAYOUT FILTER: >= {st.get('minp', MIN_PAYOUT):.0f}%\n"
-            f"🧠 Select Auto (AI) to combine all three strategies and rank signals by 3/3, 2/3, then 1/3 agreement, or choose one strategy:")
+            f"🧠 Select Auto (AI) to combine all six strategies and rank signals by agreement, or choose one strategy:")
 
 
 def manual_text(st: dict) -> str:
@@ -460,11 +463,22 @@ def admin_markup() -> InlineKeyboardMarkup:
         [btn("👥 Subscribers", "adm:subs", "primary"), btn("🆕 Recent Users", "adm:users", "primary")],
         [btn("➕ Grant Access", "adm:grant", "success"), btn("➖ Revoke Access", "adm:revoke", "danger")],
         [maintenance_button],
+        [btn("🔐 Broker locks", "adm:brokers", "primary")],
         [btn("📡 Feed / Socket Status", "adm:feed", "primary")],
         [btn("🩺 Diagnose Real Market", "adm:diag", "primary")],
         [btn("🔒 Toggle VIP-only", "adm:vip", "primary"), btn("📈 Backtest", "adm:bt", "primary")],
         [btn("Back to Home", "home", "danger")],
     ])
+
+BROKER_LOCKS = {"quotex": False, "pocket_option": False}
+
+def broker_locks_markup() -> InlineKeyboardMarkup:
+    rows = []
+    for key, label in (("quotex", "Quotex"), ("pocket_option", "Pocket Option")):
+        locked = BROKER_LOCKS[key]
+        rows.append([btn(f"{label}: {'Unlock' if locked else 'Lock'}", f"adm:broker:{key}", "danger" if not locked else "success")])
+    rows.append([btn("Back", "adm", "primary")])
+    return InlineKeyboardMarkup(rows)
 ADMIN_BACK = InlineKeyboardMarkup([[btn("Back", "adm", "primary")]])
 FEED_HEALTH_MARKUP = InlineKeyboardMarkup([
     [btn("📥 Build Quotex Candle Store", "adm:qfetch", "primary")],
@@ -1892,6 +1906,13 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show(q, pnl.home_text(user.id), PNL_MARKUP)
     elif data == "adm":
         await show(q, admin_text(), admin_markup())
+    elif data == "adm:brokers":
+        await show(q, "🔐 BROKER ACCESS\n" + LINE + "\nLock a broker to prevent regular users from generating or checking signals with it.", broker_locks_markup())
+    elif data.startswith("adm:broker:"):
+        key = data.split(":")[-1]
+        if key in BROKER_LOCKS:
+            BROKER_LOCKS[key] = not BROKER_LOCKS[key]
+        await show(q, "🔐 BROKER ACCESS\n" + LINE, broker_locks_markup())
     elif data in ("adm:maintenance_on", "adm:maintenance_off"):
         enabled = data == "adm:maintenance_on"
         accounts.set_maintenance_mode(enabled)
@@ -2085,7 +2106,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                    STEP_MARKET_MARKUP)
     elif data.startswith("strat:"):
         strategy = data.split(":", 1)[1]
-        if not st or strategy not in ("auto", "time", "trend", "meanrev"):
+        if not st or strategy not in ("auto", "time", "trend", "meanrev", "stoch", "cci", "adx"):
             await q.answer("Unknown strategy", show_alert=True)
             return
         st["strategy"] = strategy
@@ -2384,7 +2405,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|strat:(auto|time|trend|meanrev)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|strat:(auto|time|trend|meanrev|stoch|cci|adx)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
