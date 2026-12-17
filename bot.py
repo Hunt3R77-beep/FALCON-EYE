@@ -283,6 +283,7 @@ def summary_markup(chat_id: int) -> InlineKeyboardMarkup:
 
 awaiting_paste: set[int] = set()
 checker_choice: dict[int, str] = {}
+pending_quality: dict[int, dict] = {}
 independent_paste: set[int] = set()
 history_update_lock = asyncio.Lock()
 
@@ -1596,7 +1597,10 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
             owner_name = accounts.get(owner_id).get("name") or str(owner_id)
             list_meta = dict(meta or {}, text=text, origin="bot_generated", owner_id=owner_id,
                              owner_name=owner_name, list_uid=f"future-{chat_id}-{uuid.uuid4().hex}")
-            signals.save_list(chat_id, sigs, list_meta)
+            list_meta["quality_pending"] = True
+            list_meta["quality_raw_signals"] = [s.__dict__.copy() for s in sigs]
+            signals.save_list(chat_id, sigs, list_meta, activate=False)
+            pending_quality[chat_id] = {"sigs": sigs, "meta": list_meta}
             if AUTO_RESULTS_GROUP_ID is not None and application is not None and application.job_queue:
                 schedule_auto_results(application, chat_id, list_meta)
     except Exception as e:
@@ -1613,8 +1617,82 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
     parts = list(signals.chunks(text))
     for i, part in enumerate(parts):
         last = i == len(parts) - 1
-        await message.reply_text(part, reply_markup=result_markup(chat_id, bool(sigs)) if last else None,
+        markup = (InlineKeyboardMarkup([[btn("🧪 Backtest quality", "qbacktest", "success")],
+                                       [btn("Use without backtest", "qacceptall", "primary")]])
+                  if last and sigs else None)
+        await message.reply_text(part, reply_markup=markup,
                                  parse_mode="HTML")
+
+
+async def quality_filter_signals(session, candidates, meta, train_windows):
+    """Evaluate each proposed signal at its same minute using prior rolling days only."""
+    strategy_alias = {"time": "time", "trend": "trend", "meanrev": "meanrev",
+                      "stoch": "stoch", "cci": "cci", "adx": "adx"}
+    accepted, rejected, scores = [], [], {}
+    cache = {}
+    for sig in candidates:
+        key = (sig.broker or meta.get("broker", "quotex"), sig.pair)
+        if key not in cache:
+            cache[key] = await signals.load_history(session, sig.pair, 30, key[0])
+        df = cache[key]
+        passed, details = True, []
+        strategy = strategy_alias.get(sig.strategy, "time")
+        for days in train_windows:
+            if df is None or signals.history_days(df) <= days:
+                passed = False
+                details.append(f"{days}d: insufficient history")
+                continue
+            score = signals.rolling_same_minute_backtest(df, strategy, days)
+            rate = score["win_rate"]
+            details.append(f"{days}d: {score['wins']}/{score['trades']} wins" if rate is not None
+                           else f"{days}d: no qualifying trades")
+            # Require at least 3 historical trades and payout-aware break-even rate.
+            break_even = 1 / (1 + float(sig.payout or 85) / 100)
+            if score["trades"] < 3 or rate is None or rate < break_even:
+                passed = False
+        scores[(sig.pair, sig.entry, sig.side)] = details
+        (accepted if passed else rejected).append(sig)
+    return accepted, rejected, scores
+
+
+async def finalize_quality_list(q, chat_id, candidates, meta, accepted, rejected, scores):
+    pending_quality.pop(chat_id, None)
+    list_uid = meta.get("list_uid")
+    lines = ["🧪 SIGNAL QUALITY BACKTEST", LINE,
+             f"✅ ACCEPTED: {len(accepted)}", f"❌ REJECTED: {len(rejected)}"]
+    for label, items in (("ACCEPTED", accepted), ("REJECTED", rejected)):
+        lines.extend(["", f"{label}:"])
+        if not items:
+            lines.append("None")
+        for sig in items:
+            key = (sig.pair, sig.entry, sig.side)
+            detail = "; ".join(scores.get(key, ["backtest skipped"]))
+            lines.append(f"{sig.entry[11:16]} {sig.pair} {sig.side} · {detail}")
+    if not accepted:
+        signals.update_saved_list(chat_id, list_uid, [], quality_pending=False,
+                                  quality_tested=True, quality_accepted=0,
+                                  quality_rejected=len(rejected),
+                                  quality_raw_signals=[s.__dict__.copy() for s in candidates])
+        c = signals._chat(signals._db(), chat_id)
+        c["active"] = None
+        signals._write({**signals._db(), str(chat_id): c})
+        await q.message.reply_text("\n".join(lines)[:3900])
+        return
+    meta.update(quality_pending=False, quality_tested=True,
+                quality_accepted=len(accepted), quality_rejected=len(rejected),
+                quality_train_windows=sorted({int(x.split('d:')[0]) for values in scores.values() for x in values if 'd:' in x}))
+    signals.update_saved_list(chat_id, list_uid, accepted, quality_pending=False,
+                              quality_tested=True, quality_accepted=len(accepted),
+                              quality_rejected=len(rejected), quality_raw_signals=[s.__dict__.copy() for s in candidates])
+    entry = next((x for x in signals._chat(signals._db(), chat_id)["lists"] if x.get("list_uid") == list_uid), None)
+    if entry:
+        signals.set_active(chat_id, entry["id"])
+    rows = [f"✅ ACCEPTED SIGNALS ({len(accepted)})", LINE]
+    rows += [f"{s.entry[11:16]} {s.pair} {s.side}" for s in accepted]
+    rows += ["", f"❌ REJECTED ({len(rejected)})"]
+    rows += [f"{s.entry[11:16]} {s.pair} {s.side}" for s in rejected] or ["None"]
+    rows.append("\nOnly accepted signals are active in Signal Checker.")
+    await q.message.reply_text("\n".join(rows)[:3900], reply_markup=result_markup(chat_id, True))
 
 
 def schedule_auto_results(application, chat_id: int, meta: dict, attempt: int = 0,
@@ -2016,6 +2094,37 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await show(q, f"⏹ Live stopped. {n} pending signals cancelled.\n"
                           "Results for signals already posted will still be sent, followed by the session report.", BACK_HOME)
             await finish_check(context.bot, sid)
+    elif data in ("qbacktest", "qacceptall"):
+        pending = pending_quality.get(chat_id)
+        if not pending:
+            await show(q, "No generated signal list is waiting for quality review.", menu_for(user.id))
+            return
+        candidates, meta = pending["sigs"], pending["meta"]
+        if data == "qacceptall":
+            accepted, rejected, scores = candidates, [], {}
+        else:
+            window_choice = InlineKeyboardMarkup([
+                [btn("5 days", "qdays:5", "primary"), btn("7 days", "qdays:7", "primary"), btn("14 days", "qdays:14", "primary")],
+                [btn("All (5 + 7 + 14)", "qdays:all", "success")],
+            ])
+            await show(q, "Choose the historical training window for same-minute signal quality backtesting:", window_choice)
+            return
+        await finalize_quality_list(q, chat_id, candidates, meta, accepted, rejected, scores)
+    elif data.startswith("qdays:"):
+        pending = pending_quality.get(chat_id)
+        if not pending:
+            await show(q, "No generated signal list is waiting for quality review.", menu_for(user.id))
+            return
+        candidates, meta = pending["sigs"], pending["meta"]
+        days = (5, 7, 14) if data.endswith("all") else (int(data.split(":")[1]),)
+        try:
+            accepted, rejected, scores = await quality_filter_signals(
+                context.application.bot_data["session"], candidates, meta, days)
+        except Exception as exc:
+            log.exception("Future signal quality backtest failed")
+            await show(q, f"Quality backtest failed: {exc}", menu_for(user.id))
+            return
+        await finalize_quality_list(q, chat_id, candidates, meta, accepted, rejected, scores)
     elif data == "future":
         await show(q, GEN_HEADER + "👉 Step 1: Select Broker:", STEP1_MARKUP)
     elif data == "checker":                           # from a signal list: summary as a NEW message
@@ -2389,7 +2498,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|strat:(auto|time|trend|meanrev|stoch|cci|adx)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste)?|qbacktest|qacceptall|qdays:(5|7|14|all)|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|strat:(auto|time|trend|meanrev|stoch|cci|adx)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
