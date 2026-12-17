@@ -499,7 +499,7 @@ async def run_backtest(msg, session, market: str = "otc", n: int = 10) -> None:
 
     async def pull(sym):
         try:
-            df = await signals.load_history(session, sym, 8)
+            df = await signals.load_history(session, sym, 14)
             if df is not None:
                 backtest.save_store(sym, df)
         except Exception as e:
@@ -516,7 +516,16 @@ async def run_backtest(msg, session, market: str = "otc", n: int = 10) -> None:
         await note("Couldn't load enough history for a backtest.", ADMIN_BACK, True)
         return
     await note("📈 Backtest: running strategies…", force=True)
+    results = await asyncio.to_thread(backtest.suite, dfs, backtest.Opts(min_payout=MIN_PAYOUT))
     text = await asyncio.to_thread(backtest.quick_suite, dfs, backtest.Opts(min_payout=MIN_PAYOUT))
+    leaderboard = ["\n📊 OUT-OF-SAMPLE STRATEGY COMPARISON · EV / trades"]
+    for row in sorted(results, key=lambda r: r["oos"].get("ev", float("-inf")), reverse=True):
+        stats = row["oos"]
+        if stats.get("n", 0):
+            leaderboard.append(f"{row['name'].upper()}: EV {stats['ev']:+.3f} · n={stats['n']}")
+        else:
+            leaderboard.append(f"{row['name'].upper()}: no out-of-sample trades")
+    text += "\n" + "\n".join(leaderboard)
     stored = max((d.index.max() - d.index.min()).days + 1 for d in dfs.values())
     text += (f"\n\nStored history: ~{stored} days (it grows each time this runs).\n"
              "Full options (sweeps, MTG, CSV export): python backtest.py run --help")

@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw, ImageFont
 import signals
 
 
-W, H = 414, 896
+W, H = 1280, 1033
 SCALE = 1
 BG = "#07101f"
 PANEL = "#101c31"
