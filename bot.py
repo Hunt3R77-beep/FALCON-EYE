@@ -1175,7 +1175,8 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         else:
             await context.bot.send_message(sess["channel_id"], caption)
         wait_sticker = live.LIVE_STICKERS.get("wait_next")
-        if wait_sticker and not live.session_complete(sid):
+        pending_next = any(x.get("status") == "pending" for x in sess.get("items", []))
+        if wait_sticker and pending_next:
             try:
                 await context.bot.send_sticker(sess["channel_id"], wait_sticker)
             except Exception:

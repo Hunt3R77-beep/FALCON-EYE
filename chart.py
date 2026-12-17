@@ -12,8 +12,8 @@ from PIL import Image, ImageDraw, ImageFont
 import signals
 
 
-SCALE = 2
-W, H = 2000 * SCALE, 1125 * SCALE
+W, H = 414, 896
+SCALE = 1
 BG = "#07101f"
 PANEL = "#101c31"
 CHART = "#07101f"
@@ -121,17 +121,18 @@ def render_signal_chart(df: pd.DataFrame, item: dict, session: dict, result: boo
     hi += span * 0.06
 
     image = Image.new("RGB", (W, H), BG)
-    f_brand = _scaled_font(38, True)
-    f_title = _scaled_font(32, True)
-    f_sub = _scaled_font(23)
-    f_section = _scaled_font(21, True)
-    f_body = _scaled_font(25, True)
-    f_small = _scaled_font(18)
-    f_direction = _scaled_font(34, True)
+    # Portrait phone canvas: compact signal summary above a large, readable chart.
+    f_brand = _font(18, True)
+    f_title = _font(16, True)
+    f_sub = _font(11)
+    f_section = _font(12, True)
+    f_body = _font(13, True)
+    f_small = _font(9)
+    f_direction = _font(16, True)
 
     # Keep the layout authored in 2000x1125 logical coordinates while drawing
     # at double resolution for crisp Telegram image scaling.
-    d = _ScaledDraw(ImageDraw.Draw(image), SCALE)
+    d = ImageDraw.Draw(image)
 
     side = str(item.get("side", "CALL")).upper()
     accent = TEAL if side == "CALL" else PINK
@@ -149,46 +150,23 @@ def render_signal_chart(df: pd.DataFrame, item: dict, session: dict, result: boo
         "TIE": ("TIE · REFUND", GOLD), "NO DATA": ("RESULT UNAVAILABLE", MUTED),
     }.get(result_code, ("RESULT PENDING", MUTED))
 
-    # Two-panel card: brand and candle-pressure summary at left, large chart at right.
-    d.rounded_rectangle((5, 5, W - 6, H - 6), radius=28, outline=CYAN, width=4)
-    d.rounded_rectangle((20, 20, 585, 580), radius=24, fill=PANEL, outline="#20506b", width=2)
-    d.rounded_rectangle((20, 600, 585, 1105), radius=24, fill=PANEL, outline="#20506b", width=2)
-    d.rounded_rectangle((610, 20, 1980, 1105), radius=24, fill=CHART, outline="#20506b", width=2)
-
-    # Branded header strip with a blue-to-violet gradient.
-    for x in range(38, 568, 3):
-        ratio = (x - 38) / 530
-        color = (int(40 + 95 * ratio), int(91 - 25 * ratio), int(232 - 12 * ratio))
-        d.line((x, 38, x, 107), fill=color, width=3)
-    d.rounded_rectangle((38, 38, 568, 107), radius=16, outline=CYAN, width=2)
-    d.text((62, 51), "⬡", font=f_title, fill=TEXT)
-    d.text((109, 50), "FALCON EYE", font=f_brand, fill=TEXT)
-
-    def info_card(y, left_label, left_value, right_label=None, right_value=None,
-                  right_color=TEAL, left_color=TEXT):
-        d.rounded_rectangle((38, y, 568, y + 74), radius=14, fill="#12223a", outline="#23405e", width=1)
-        d.rounded_rectangle((39, y + 12, 45, y + 62), radius=3, fill=CYAN)
-        d.text((58, y + 8), left_label, font=f_small, fill=MUTED)
-        d.text((58, y + 34), str(left_value)[:24], font=f_section, fill=left_color)
-        if right_label:
-            d.line((330, y + 12, 330, y + 62), fill="#263b57", width=2)
-            d.text((350, y + 8), right_label, font=f_small, fill=MUTED)
-            d.text((350, y + 34), str(right_value)[:17], font=f_section, fill=right_color)
-
-    info_card(124, "PAIR", pair, "PAYOUT", f"{float(item.get('payout') or 0):.0f}%", GOLD)
-    info_card(207, "TRADE TIME", f"{entry_display:%H:%M}  ({signals.tz_label()})")
-    info_card(290, "DIRECTION", "CALL" if side == "CALL" else "PUT", "CONFIDENCE",
-              f"{float(confidence):.0f}%" if confidence is not None else "—", accent, accent)
-    info_card(373, "STRATEGY", strategy_name, "STATUS", result_label if result else "LIVE SIGNAL",
-              result_color if result else accent, PURPLE)
-    d.rounded_rectangle((38, 466, 568, 550), radius=14, fill="#162447", outline=PURPLE, width=2)
-    d.text((303, 477), "FALCON EYE  ·  M1 LIVE SIGNAL", font=f_section, fill=TEXT, anchor="mt")
+    d.rounded_rectangle((2, 2, W - 3, H - 3), radius=12, outline=CYAN, width=2)
+    d.rounded_rectangle((8, 8, W - 8, 156), radius=11, fill=PANEL, outline="#20506b", width=1)
+    d.rounded_rectangle((15, 14, W - 15, 40), radius=7, fill="#394ed8", outline=CYAN, width=1)
+    d.text((22, 19), "FALCON EYE", font=f_brand, fill=TEXT)
+    d.text((W - 20, 20), broker, font=f_small, fill=TEXT, anchor="rt")
+    d.text((16, 49), pair[:30], font=f_section, fill=TEXT)
+    d.text((16, 68), f"{side}  ·  {entry_display:%H:%M} {signals.tz_label()}  ·  {float(item.get('payout') or 0):.0f}% PAYOUT",
+           font=f_small, fill=accent)
+    d.text((16, 84), f"{strategy_name[:22]}  ·  {result_label if result else 'LIVE SIGNAL'}",
+           font=f_small, fill=PURPLE if not result else result_color)
+    d.text((16, 101), f"CONFIDENCE  {float(confidence):.0f}%" if confidence is not None else "CONFIDENCE  —",
+           font=f_small, fill=MUTED)
     session_items = session.get("items", []) if isinstance(session, dict) else []
     if session_items:
         import live
         tally = live.tally(session)
-        d.text((303, 516), f"SESSION  {tally['wins']:02d} WIN  ·  {tally['losses']:02d} LOSS",
-               font=f_small, fill=GOLD, anchor="mt")
+        d.text((16, 119), f"SESSION  {tally['wins']} WIN  ·  {tally['losses']} LOSS", font=f_small, fill=GOLD)
 
     # Calculate directional body pressure over the visible candles.
     bodies = (closes - opens).abs()
@@ -198,39 +176,23 @@ def render_signal_chart(df: pd.DataFrame, item: dict, session: dict, result: boo
     buyers = round(buy_weight / total_weight * 100)
     sellers = 100 - buyers
     pressure = buyers - sellers
-    d.text((42, 625), "CANDLE PRESSURE", font=f_section, fill=CYAN)
-    d.text((303, 663), f"{abs(pressure)}% {'BUY' if pressure >= 0 else 'SELL'} PRESSURE",
-           font=f_section, fill=TEAL if pressure >= 0 else PINK, anchor="mt")
-    d.line((60, 704, 548, 704), fill=GRID, width=1)
-    d.text((62, 722), "BUYERS", font=f_small, fill=MUTED)
-    d.text((548, 722), "SELLERS", font=f_small, fill=MUTED, anchor="ra")
-    bar_y, bar_h = 770, 215
-    center_x, bar_w = 303, 92
-    # Tall paired bars match the reference while exposing the calculation basis.
-    for x, pct, color in ((center_x - 136, buyers, TEAL), (center_x + 44, sellers, PINK)):
-        d.rounded_rectangle((x, bar_y, x + bar_w, bar_y + bar_h), radius=14, fill="#0a1526", outline=color, width=3)
-        fill_h = max(5, int((bar_h - 8) * pct / 100))
-        d.rounded_rectangle((x + 5, bar_y + bar_h - fill_h - 4, x + bar_w - 5, bar_y + bar_h - 4),
-                            radius=10, fill=color)
-    d.text((center_x - 90, 1000), f"{buyers}%", font=f_title, fill=TEAL, anchor="mt")
-    d.text((center_x + 90, 1000), f"{sellers}%", font=f_title, fill=PINK, anchor="mt")
-    d.text((center_x - 90, 1043), "BUY", font=f_small, fill=MUTED, anchor="mt")
-    d.text((center_x + 90, 1043), "SELL", font=f_small, fill=MUTED, anchor="mt")
+    d.text((16, 139), f"CANDLE PRESSURE  BUY {buyers}% / SELL {sellers}%", font=f_small, fill=TEAL if pressure >= 0 else PINK)
 
     # Chart area and price scale.
-    plot_left, plot_right, plot_top, plot_bottom = 650, 1815, 92, 1015
-    for i in range(6):
-        y = plot_top + (plot_bottom - plot_top) * i / 5
-        value = hi - (hi - lo) * i / 5
-        d.line((plot_left, y, plot_right, y), fill=GRID, width=2 if i in (0, 5) else 1)
-        d.text((1865, y - 12), _price(value), font=f_small, fill=MUTED)
-    for i in range(11):
-        x = plot_left + (plot_right - plot_left) * i / 10
+    plot_left, plot_right, plot_top, plot_bottom = 24, 350, 184, 824
+    d.rounded_rectangle((8, 166, W - 8, 866), radius=10, fill=CHART, outline="#20506b", width=1)
+    for i in range(7):
+        y = plot_top + (plot_bottom - plot_top) * i / 6
+        value = hi - (hi - lo) * i / 6
+        d.line((plot_left, y, plot_right, y), fill=GRID, width=1)
+        d.text((356, y - 5), _price(value), font=f_small, fill=MUTED)
+    for i in range(5):
+        x = plot_left + (plot_right - plot_left) * i / 4
         d.line((x, plot_top, x, plot_bottom), fill="#142238", width=1)
 
     n = len(data)
     step = (plot_right - plot_left) / max(n, 1)
-    candle_width = max(9, min(25, int(step * 0.64)))
+    candle_width = max(3, min(8, int(step * 0.72)))
 
     def y_at(price):
         return plot_bottom - (price - lo) / (hi - lo) * (plot_bottom - plot_top)
@@ -256,20 +218,20 @@ def render_signal_chart(df: pd.DataFrame, item: dict, session: dict, result: boo
 
     watermark = "FALCON EYE"
     d.text(((plot_left + plot_right) // 2, (plot_top + plot_bottom) // 2), watermark,
-           font=_scaled_font(108, True), fill="#111d32", anchor="mm")
+           font=_font(28, True), fill="#111d32", anchor="mm")
     for i, (open_price, close_price, high, low) in enumerate(zip(opens, closes, highs, lows)):
         x = plot_left + (i + .5) * step
         color = TEAL if close_price >= open_price else PINK
-        d.line((x, y_at(float(high)), x, y_at(float(low))), fill=color, width=3)
+        d.line((x, y_at(float(high)), x, y_at(float(low))), fill=color, width=2)
         y1, y2 = sorted((y_at(float(open_price)), y_at(float(close_price))))
-        if y2 - y1 < 5:
-            y2 = y1 + 5
+        if y2 - y1 < 2:
+            y2 = y1 + 2
         d.rounded_rectangle((x - candle_width / 2, y1, x + candle_width / 2, y2), radius=3, fill=color)
 
     # Direction chip and entry/result marker.
-    d.rounded_rectangle((635, 38, 790, 84), radius=15, fill="#09291f" if side == "CALL" else "#321527",
-                        outline=accent, width=2)
-    d.text((712, 48), "▲ CALL" if side == "CALL" else "▼ PUT", font=f_section, fill=accent, anchor="mt")
+    d.rounded_rectangle((16, 174, 83, 194), radius=6, fill="#09291f" if side == "CALL" else "#321527",
+                        outline=accent, width=1)
+    d.text((49, 179), "▲ CALL" if side == "CALL" else "▼ PUT", font=f_small, fill=accent, anchor="mt")
     if result:
         outcome_candles = {"WIN": 1, "TIE": 1, "WIN1": 2, "LOSS_TIE": 2, "LOSS": 2}
         marker_time = entry_time + pd.Timedelta(minutes=outcome_candles.get(result_code, 1) - 1)
@@ -284,27 +246,27 @@ def render_signal_chart(df: pd.DataFrame, item: dict, session: dict, result: boo
                         radius=5, fill="#10233a")
     d.line((marker_x, plot_top, marker_x, plot_bottom), fill=marker_color, width=2)
     marker_y = y_at(float(closes.iloc[marker_i]))
-    d.line((marker_x, marker_y - 55, marker_x, marker_y - 12), fill=accent, width=5)
-    d.polygon([(marker_x, marker_y - 5), (marker_x - 12, marker_y - 20),
-               (marker_x + 12, marker_y - 20)], fill=accent)
-    label_w = d.textbbox((0, 0), marker_label, font=f_small)[2] + 24
+    d.line((marker_x, marker_y - 28, marker_x, marker_y - 8), fill=accent, width=2)
+    d.polygon([(marker_x, marker_y - 3), (marker_x - 5, marker_y - 10),
+               (marker_x + 5, marker_y - 10)], fill=accent)
+    label_w = d.textbbox((0, 0), marker_label, font=f_small)[2] + 8
     label_left = min(max(plot_left + 6, marker_x - label_w / 2), plot_right - label_w - 6)
-    label_y = max(plot_top + 8, marker_y - 102)
-    d.rounded_rectangle((label_left, label_y, label_left + label_w, label_y + 38), radius=12,
+    label_y = max(plot_top + 5, marker_y - 40)
+    d.rounded_rectangle((label_left, label_y, label_left + label_w, label_y + 18), radius=5,
                         fill=PANEL, outline=marker_color, width=2)
-    d.text((label_left + 12, label_y + 9), marker_label, font=f_small, fill=marker_color)
+    d.text((label_left + 4, label_y + 3), marker_label, font=f_small, fill=marker_color)
 
     last_price = float(closes.iloc[-1])
-    price_y = min(max(y_at(last_price) - 18, plot_top + 5), plot_bottom - 40)
+    price_y = min(max(y_at(last_price) - 8, plot_top + 2), plot_bottom - 16)
     d.line((plot_left, y_at(last_price), plot_right, y_at(last_price)), fill="#36769a", width=1)
-    d.rounded_rectangle((plot_right + 5, price_y, 1970, price_y + 36), radius=9,
+    d.rounded_rectangle((plot_right + 2, price_y, 407, price_y + 16), radius=4,
                         fill="#0c2035", outline=CYAN, width=2)
-    d.text((1938, price_y + 7), _price(last_price), font=f_small, fill=TEXT, anchor="rt")
+    d.text((404, price_y + 3), _price(last_price), font=f_small, fill=TEXT, anchor="rt")
     countdown = max(0, int((datetime.fromisoformat(item["entry"]) - signals.now_feed()).total_seconds()))
     countdown_text = f"{countdown // 60:02d}:{countdown % 60:02d}" if not result else result_label
-    d.text((1940, 66), countdown_text, font=f_small, fill=accent, anchor="rt")
-    d.text((plot_left, 1045), f"{data.index[0]:%H:%M}", font=f_small, fill=MUTED)
-    d.text((plot_right, 1045), f"{data.index[-1]:%H:%M}  ·  CANDLE TIME {signals.tz_label()}",
+    d.text((W - 17, 47), countdown_text, font=f_small, fill=accent, anchor="rt")
+    d.text((plot_left, 837), f"{data.index[0]:%H:%M}", font=f_small, fill=MUTED)
+    d.text((plot_right, 837), f"{data.index[-1]:%H:%M} · {signals.tz_label()}",
            font=f_small, fill=MUTED, anchor="rt")
 
     output = BytesIO()
