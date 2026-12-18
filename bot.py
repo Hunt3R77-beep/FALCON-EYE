@@ -322,16 +322,6 @@ STEP1_MARKUP = InlineKeyboardMarkup([
     [btn("🔵 Quotex", "br:quotex", "primary"), btn("🟣 Pocket Option", "br:pocket_option", "success")],
     [btn("Back to Home", "home", "danger")],
 ])
-SCAN_MODE_MARKUP = InlineKeyboardMarkup([
-    [btn("🔎 Normal Scan", "scan:normal", "primary")],
-    [btn("💎 Pro Scan", "scan:pro", "success")],
-    [btn("Back", "future", "danger")],
-])
-PRO_MODE_MARKUP = InlineKeyboardMarkup([
-    [btn("🤖 Auto AI · Next 2 Hours", "pro:auto", "success")],
-    [btn("🛠 Manual", "pro:manual", "primary")],
-    [btn("Back", "scan:back", "danger")],
-])
 STEP_PAYOUT_MARKUP = InlineKeyboardMarkup([
     [btn("70%", "pay:70", "primary"), btn("75%", "pay:75", "primary")],
     [btn("80%", "pay:80", "success"), btn("90%", "pay:90", "success")],
@@ -344,9 +334,7 @@ STEP_MARKET_MARKUP = InlineKeyboardMarkup([
 ])
 STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
     [btn("🕒 Time of Day", "strat:time", "primary"), btn("📈 Trend", "strat:trend", "primary")],
-    [btn("↩️ Mean Reversion", "strat:meanrev", "primary")],
-    [btn("📊 RSI", "strat:rsi", "primary"), btn("📈 EMA Cross", "strat:ema", "primary")],
-    [btn("🕯 Candle Streak", "strat:streak", "primary")],
+    [btn("↩️ Trend Pullback", "strat:pullback", "primary"), btn("🚀 Breakout Retest", "strat:breakout", "primary")],
     [btn("⚡ Pulse", "strat:pulse", "success")],
     [btn("Back to Market", "strategyback", "danger")],
 ])
@@ -378,8 +366,8 @@ def strategy_label(mode: str) -> str:
     if isinstance(mode, list):
         return "MANUAL · " + ", ".join(strategy_label(item) for item in mode)
     return {"auto": "AUTO (AI) · ALL STRATEGIES", "time": "TIME OF DAY",
-            "trend": "TREND", "meanrev": "MEAN REVERSION", "rsi": "RSI",
-            "ema": "EMA CROSS", "streak": "CANDLE STREAK", "pulse": "PULSE"}.get(mode, "AUTO (AI)")
+            "trend": "TREND", "pullback": "TREND PULLBACK", "breakout": "BREAKOUT RETEST",
+            "pulse": "PULSE"}.get(mode, "AUTO (AI)")
 
 
 def strategy_text(st: dict) -> str:
@@ -2299,24 +2287,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         flow[chat_id] = {"broker": broker}
         await show(q, GEN_HEADER + f"BROKER: {'POCKET OPTION' if broker == 'pocket_option' else 'QUOTEX'}\n"
-                   "👉 Choose a scan type:", SCAN_MODE_MARKUP)
-    elif data == "scan:back":
-        await show(q, GEN_HEADER + f"BROKER: {'POCKET OPTION' if (st or {}).get('broker') == 'pocket_option' else 'QUOTEX'}\n"
-                   "👉 Choose a scan type:", SCAN_MODE_MARKUP)
-    elif data == "scan:normal":
-        await show(q, GEN_HEADER + "NORMAL SCAN\n👉 Step 2: Select minimum payout:", STEP_PAYOUT_MARKUP)
-    elif data == "scan:pro":
-        await show(q, GEN_HEADER + "PRO SCAN\nChoose Auto AI or set up a manual scan:", PRO_MODE_MARKUP)
-    elif data == "pro:auto":
-        st.update({"scan_mode": "pro_auto", "market": "both", "minp": MIN_PAYOUT,
-                   "mode": "auto", "strategy": "auto", "sel": set(), "page": 0})
-        await show(q, "💎 PRO AUTO AI\n" + LINE + "\n"
-                   "Scanning the strongest open OTC and real pairs for the next two hours.\n"
-                   "Choose the number of signals for the list:", quantity_markup())
-    elif data == "pro:manual":
-        st["scan_mode"] = "pro_manual"
-        st["minp"] = 0
-        await show(q, "💎 PRO MANUAL\nChoose the market type for pair selection:", STEP_MARKET_MARKUP)
+                   "NORMAL SCAN\n👉 Step 2: Select minimum payout:", STEP_PAYOUT_MARKUP)
     elif data.startswith("pay:"):
         try:
             minp = float(data.split(":", 1)[1])
@@ -2338,7 +2309,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await show(q, GEN_HEADER + "👉 Step 1: Select Broker:", STEP1_MARKUP)
         else:
             await show(q, GEN_HEADER + f"BROKER: {'POCKET OPTION' if broker == 'pocket_option' else 'QUOTEX'}\n"
-                       "👉 Choose a scan type:", SCAN_MODE_MARKUP)
+                       "NORMAL SCAN\n👉 Step 2: Select minimum payout:", STEP_PAYOUT_MARKUP)
     elif data == "brokerback":
         flow.pop(chat_id, None)
         await show(q, GEN_HEADER + "👉 Step 1: Select Broker:", STEP1_MARKUP)
@@ -2355,7 +2326,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                    STEP_MARKET_MARKUP)
     elif data.startswith("strat:"):
         strategy = data.split(":", 1)[1]
-        if not st or strategy not in ("time", "trend", "meanrev", "rsi", "ema", "streak", "pulse"):
+        if not st or strategy not in ("time", "trend", "pullback", "breakout", "pulse"):
             await q.answer("Unknown strategy", show_alert=True)
             return
         st["strategy"] = strategy
@@ -2679,7 +2650,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|scan:(normal|pro|back)|pro:(auto|manual)|back:(quantity|confidence)|qty:(5|10|15|20|25|30)|payoutback|brokerback|strategyback|strat:(time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(time|trend|pullback|breakout|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3

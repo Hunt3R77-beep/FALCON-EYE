@@ -235,6 +235,35 @@ def sig_trend(df: pd.DataFrame, fast: int = 9, slow: int = 21,
     return out
 
 
+def sig_pullback(df: pd.DataFrame, fast: int = 9, slow: int = 21) -> pd.Series:
+    """Enter after price pulls back through the fast EMA and closes back with trend."""
+    close = df["close"]
+    fast_line = close.ewm(span=fast, adjust=False).mean()
+    slow_line = close.ewm(span=slow, adjust=False).mean()
+    uptrend, downtrend = fast_line > slow_line, fast_line < slow_line
+    bullish = uptrend & (close.shift(1) <= fast_line.shift(1)) & (close > fast_line)
+    bearish = downtrend & (close.shift(1) >= fast_line.shift(1)) & (close < fast_line)
+    out = pd.Series(np.select([bullish, bearish], [1, -1], default=0), index=df.index)
+    out.iloc[:slow * 3] = 0
+    return out
+
+
+def sig_breakout_retest(df: pd.DataFrame, lookback: int = 20, tolerance_atr: float = 0.15) -> pd.Series:
+    """Enter when price retests a prior range breakout level and closes back beyond it."""
+    high, low, close = df["high"], df["low"], df["close"]
+    tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
+    atr = tr.rolling(14, min_periods=14).mean()
+    resistance = high.rolling(lookback, min_periods=lookback).max().shift(2)
+    support = low.rolling(lookback, min_periods=lookback).min().shift(2)
+    broke_up = close.shift(1) > resistance
+    broke_down = close.shift(1) < support
+    bullish = broke_up & (low <= resistance + atr * tolerance_atr) & (close > resistance)
+    bearish = broke_down & (high >= support - atr * tolerance_atr) & (close < support)
+    out = pd.Series(np.select([bullish, bearish], [1, -1], default=0), index=df.index)
+    out.iloc[:lookback + 14] = 0
+    return out
+
+
 def sig_meanrev(df: pd.DataFrame, period: int = 14, lo: float = 30, hi: float = 70,
                 band_period: int = 20, width: float = 2.0) -> pd.Series:
     """Mean reversion on RSI leaving an extreme as price re-enters its Bollinger band."""
@@ -359,6 +388,8 @@ STRATEGIES = {
                {"fast": [8, 12], "slow": [21, 26], "signal": [6, 9]}),
     "trend":  (sig_trend, {"fast": 9, "slow": 21, "macd_fast": 12, "macd_slow": 26, "macd_signal": 9},
                {"fast": [5, 9], "slow": [13, 21], "macd_fast": [12], "macd_slow": [26], "macd_signal": [9]}),
+    "pullback": (sig_pullback, {"fast": 9, "slow": 21}, {"fast": [5, 9, 12], "slow": [13, 21, 26]}),
+    "breakout": (sig_breakout_retest, {"lookback": 20, "tolerance_atr": 0.15}, {"lookback": [10, 20, 30], "tolerance_atr": [0.1, 0.15, 0.2]}),
     "meanrev": (sig_meanrev, {"period": 14, "lo": 30, "hi": 70, "band_period": 20, "width": 2.0},
                 {"period": [7, 14], "lo": [25, 30], "hi": [70, 75], "band_period": [14, 20], "width": [1.8, 2.0]}),
     "bb":     (sig_bollinger, {"period": 20, "width": 2.0},
@@ -381,7 +412,7 @@ class Opts:
     is_frac: float = 0.5            # share of the date range used as in-sample
     min_is_trades: int = 100        # a sweep candidate needs at least this many in-sample trades
     sweep: bool = False
-    names: tuple = ("tod", "trend", "meanrev", "rsi", "ema", "streak", "random")
+    names: tuple = ("tod", "trend", "pullback", "breakout", "meanrev", "rsi", "ema", "streak", "random")
 
 
 EMPTY_TRADES = ["entry", "side", "result", "net", "payout", "pair"]

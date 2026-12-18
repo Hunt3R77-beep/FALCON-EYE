@@ -214,9 +214,8 @@ def find_patterns(df: pd.DataFrame | None, min_rate: float = MIN_RATE):
 def _strategy_entry_signals(df: pd.DataFrame, strategy: str) -> pd.Series:
     """Return causal strategy directions indexed by their next-candle entry time."""
     import backtest
-    signal_functions = {"trend": backtest.sig_trend, "meanrev": backtest.sig_meanrev,
-                        "rsi": backtest.sig_rsi, "ema": backtest.sig_ema,
-                        "streak": backtest.sig_streak, "pulse": backtest.sig_supertrend}
+    signal_functions = {"trend": backtest.sig_trend, "pullback": backtest.sig_pullback,
+                        "breakout": backtest.sig_breakout_retest, "pulse": backtest.sig_supertrend}
     raw = signal_functions[strategy](df)
     if strategy == "trend":
         raw = -raw
@@ -253,7 +252,7 @@ def _minimum_pattern_observations(days: int, strategy: str) -> int:
 
 def future_pattern_sides(df: pd.DataFrame | None, min_rate: float = MIN_RATE,
                          strategy: str = "time", matrix: pd.DataFrame | None = None) -> dict[int, str]:
-    """Fit a time-slot, trend, or mean-reversion direction model on past data."""
+    """Fit a same-minute direction model for one supported strategy."""
     if df is None or df.empty:
         return {}
     matrix = matrix if matrix is not None else _pattern_matrix(df, strategy)
@@ -671,7 +670,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     history_days_limit = history_days_limit or MAX_HISTORY_DAYS
     list_limit = max(1, min(int(list_limit or MAX_LIST), 40))
     minimum_gap = max(3, MIN_GAP_MIN)
-    strategy_names = ("time", "trend", "meanrev", "rsi", "ema", "streak", "pulse")
+    strategy_names = ("time", "trend", "pullback", "breakout", "pulse")
     if strategy_mode == "auto":
         strategies = strategy_names
     elif isinstance(strategy_mode, (list, tuple)):
@@ -933,12 +932,12 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
              f"{sum(m['symbol'].endswith('_otc') for m in ranked)} OTC", LINE,
              "<pre>" + html.escape(f"{'PAIR':<13} {'PAY%':>4} {'MOD':<4} {'F':>2} {'AG':>4} {'TIME':>5} {'SIDE':<4} {'RES':<3}"),
              ]
-    lines += ["F = pattern filter · AG = agreeing model families / 7 · codes: TOD, TRND, MR, RSI, EMA, STRK, PULSE.",
+    lines += ["F = pattern filter · AG = agreeing model families / 7 · codes: TOD, TRND, PBACK, BRKRT, PULSE.",
               "Agreement is a ranking signal, not a tested win rate or profitability claim."]
     for sg in chosen:
         t = feed_to_display(datetime.fromisoformat(sg.entry)).strftime("%H:%M")
         label = (sg.name or sg.pair).upper().replace(" (OTC)", " OTC")[:13]
-        model = {"time": "TOD", "trend": "TRND", "meanrev": "MR", "rsi": "RSI", "ema": "EMA", "streak": "STRK", "pulse": "PULSE"}.get(sg.strategy, sg.strategy[:5].upper())
+        model = {"time": "TOD", "trend": "TRND", "pullback": "PBACK", "breakout": "BRKRT", "pulse": "PULSE"}.get(sg.strategy, sg.strategy[:5].upper())
         agreement = f"{sg.ta_votes}/3"
         result = ICONS[sg.result]
         row = f"{label:<13} {sg.payout:>3.0f}% {model:<4} {sg.filter_rate * 100:>2.0f} {agreement:>4} {t:>5} {sg.side:<4} {result:<3}"
@@ -1348,7 +1347,7 @@ def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | l
         for sg in sorted(items, key=lambda x: x.entry):
             t = feed_to_display(datetime.fromisoformat(sg.entry)).strftime("%H:%M")
             pair_label = (sg.name or sg.pair).upper().replace(" (OTC)", " OTC")[:13]
-            model = {"time": "TOD", "trend": "TRND", "meanrev": "MR", "rsi": "RSI", "ema": "EMA", "streak": "STRK", "pulse": "PULSE"}.get(sg.strategy, sg.strategy[:5].upper())
+            model = {"time": "TOD", "trend": "TRND", "pullback": "PBACK", "breakout": "BRKRT", "pulse": "PULSE"}.get(sg.strategy, sg.strategy[:5].upper())
             filter_text = f"{sg.filter_rate * 100:.0f}" if sg.filter_rate else "-"
             agreement = f"{sg.ta_votes}/3" if sg.ta_votes else "-"
             low_otc_payout = sg.pair.lower().endswith("_otc") and sg.payout < 80
