@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
@@ -1303,6 +1304,16 @@ async def known_symbols(session, broker: str = "quotex"):
 TIME_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
 CALL_RE = re.compile(r"\b(call|buy|up|higher)\b|🟢|🔼|⬆|📈", re.I)
 PUT_RE = re.compile(r"\b(put|sell|down|lower)\b|🔴|🔽|⬇|📉", re.I)
+STRATEGY_RE = re.compile(r"\b(?:strategy|strat|model)\s*[:=\-]\s*(time(?:\s+of\s+day)?|trend|mean\s*reversion|meanrev|rsi|ema(?:\s+cross)?|streak|pulse)\b", re.I)
+
+
+def _parse_strategy(text: str) -> str:
+    match = STRATEGY_RE.search(unicodedata.normalize("NFKC", text))
+    if not match:
+        return "time"
+    value = re.sub(r"\s+", "", match.group(1).lower())
+    return {"timeofday": "time", "meanreversion": "meanrev", "meanrev": "meanrev",
+            "emacross": "ema"}.get(value, value)
 
 
 LIVE_WRAP_HOURS = int(os.getenv("LIVE_WRAP_HOURS", "6"))
@@ -1314,8 +1325,10 @@ def parse_pasted(text: str, known: dict, payouts: dict, limit: int = 100, live: 
     live=True: times are upcoming; a time that already passed stays 'passed' unless the list wraps
     past midnight (next occurrence within LIVE_WRAP_HOURS)."""
     now_d = feed_to_display(now_feed())
+    strategy = _parse_strategy(text)
     out = []
-    for line in text.splitlines():
+    normalized_text = unicodedata.normalize("NFKC", text).replace("−", "-").replace("–", "-")
+    for line in normalized_text.splitlines():
         tm = TIME_RE.search(line)
         if not tm:
             continue
@@ -1324,6 +1337,13 @@ def parse_pasted(text: str, known: dict, payouts: dict, limit: int = 100, live: 
             continue
         rest = re.sub(r"[^a-z0-9]", "", (line[:tm.start()] + line[tm.end():]).lower())
         sym = next((s for norm, s in known.items() if norm in rest), None)
+        if not sym:
+            compact = re.sub(r"[^a-z0-9]", "", line.lower())
+            otc = "otc" in compact
+            tokens = re.findall(r"[a-z]{3,6}", compact)
+            if len(tokens) >= 2:
+                pair_norm = "".join(tokens[:2]) + ("otc" if otc else "")
+                sym = next((s for norm, s in known.items() if norm == pair_norm or norm.startswith(pair_norm)), None)
         if not sym:
             continue
         entry = now_d.replace(hour=int(tm.group(1)), minute=int(tm.group(2)), second=0, microsecond=0)
@@ -1334,7 +1354,7 @@ def parse_pasted(text: str, known: dict, payouts: dict, limit: int = 100, live: 
             entry -= timedelta(days=1)
         out.append(Signal(sym, display_to_feed(entry).isoformat(), "CALL" if is_call else "PUT",
                           payout=payouts.get(sym, DEFAULT_PAYOUT), name=_mk_cache.get(broker, {}).get("names", {}).get(sym, ""),
-                          broker=broker))
+                          broker=broker, strategy=strategy))
         if len(out) >= limit:
             break
     return out
