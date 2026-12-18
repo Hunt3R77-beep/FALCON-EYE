@@ -671,6 +671,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     if strategy_mode not in ("auto", *strategy_names):
         raise ValueError(f"Unknown strategy mode: {strategy_mode}")
     strategies = strategy_names if strategy_mode == "auto" else (strategy_mode,)
+    pulse_confidence_floor = 0.80
     rates = ((min_conf / 100,) if min_conf is not None
              else PATTERN_FILTER_RATES or (MIN_RATE,))
     open_m = await feed.get_open_markets(session, broker)
@@ -812,18 +813,16 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
         if current is None or candidate_rank > current_rank:
             unique_candidates[key] = candidate
     cands = list(unique_candidates.values())
+    if strategy_mode == "pulse":
+        cands = [candidate for candidate in cands
+                 if candidate.model_score >= pulse_confidence_floor * 100
+                 and candidate.filter_rate >= pulse_confidence_floor]
     cands.sort(key=lambda s: (-s.ta_votes, -s.filter_rate, -s.learner_rate,
                               -s.learner_n, -s.model_score, s.entry, s.pair))
     chosen = []
 
     def fits(c) -> bool:
         tc = datetime.fromisoformat(c.entry)
-        # Pulse is a continuous Supertrend direction, so multiple pairs can
-        # legitimately qualify for the same entry minute. Keep one per pair,
-        # but do not let the global spacing rule collapse Pulse to one pair.
-        if c.strategy == "pulse":
-            return all(x.pair != c.pair or abs((tc - datetime.fromisoformat(x.entry)).total_seconds()) >= MIN_GAP_MIN * 60
-                       for x in chosen)
         return all(abs((tc - datetime.fromisoformat(x.entry)).total_seconds()) >= MIN_GAP_MIN * 60 for x in chosen)
 
     for candidate in cands:
