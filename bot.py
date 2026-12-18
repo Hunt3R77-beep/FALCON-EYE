@@ -2329,7 +2329,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     extra.extend(await pnl_update(update.effective_user.id, lid, imported_meta, sigs, session))
     label = "POCKET OPTION" if sigs[0].broker == "pocket_option" else "QUOTEX"
     summary_text = signals.format_summary(imported_meta, sigs, [f"BROKER: {label}", *extra])
-    if admin_manual_list and not preserve_active:
+    if admin_manual_list:
         await update.message.reply_text(summary_text, reply_markup=admin_manual_result_markup(chat_id, has_nonwinners), parse_mode="HTML")
     else:
         await send_summary(update.message, chat_id, summary_text, controls=not preserve_active)
