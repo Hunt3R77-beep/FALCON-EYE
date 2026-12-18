@@ -770,9 +770,9 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                         wanted = 1 if side == "CALL" else -1
                         consistency = float((observations == wanted).mean())
                         # Trend keeps its original historical score, while its
-                        # emitted direction is reversed for Quotex only.
+                        # emitted direction is reversed for both brokers.
                         signal_side = side
-                        if strategy == "trend" and str(broker).strip().lower() == "quotex":
+                        if strategy == "trend":
                             signal_side = "PUT" if side == "CALL" else "CALL"
                         votes = slot_votes.setdefault(minute, {}).setdefault(signal_side, {})
                         if strategy in strat_diag:
