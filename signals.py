@@ -1224,8 +1224,6 @@ def evaluate(s: Signal, df, now: datetime) -> str:
     """WIN = won on the entry candle. WIN1 = lost it, won the NEXT candle (MTG 1).
     LOSS = lost both. LOSS_TIE = lost the first, the MTG candle was a doji (refunded).
     MTG_WAIT = lost the first, MTG candle not closed yet. TIE = first candle was a doji."""
-    if s.pair.lower().endswith("_otc") and s.payout < 80:
-        return "AVOID"
     shift = timedelta(0) if CANDLE_TIME_IS_OPEN else timedelta(minutes=1)
     entry = datetime.fromisoformat(s.entry)
     d0 = _dir_at(df, pd.Timestamp(entry + shift))
@@ -1248,9 +1246,10 @@ def evaluate(s: Signal, df, now: datetime) -> str:
 
 async def check_signals(session, sigs: list[Signal], broker: str | None = None) -> list[Signal]:
     now = now_feed()
-    # AVOID was previously applied to all pairs; allow real-market entries to be checked again.
+    # Older lists stored AVOID as the result. Restore them to pending so checker
+    # can record the actual candle outcome while the payout warning stays separate.
     for signal in sigs:
-        if signal.result == "AVOID" and not signal.pair.lower().endswith("_otc"):
+        if signal.result == "AVOID":
             signal.result = "PENDING"
     payout_groups: dict[str, list[Signal]] = {}
     for signal in sigs:
@@ -1260,17 +1259,12 @@ async def check_signals(session, sigs: list[Signal], broker: str | None = None) 
     async def update_payouts(source, group):
         markets = await feed.get_all_markets(session, source)
         for signal in group:
-            if signal.result not in ACTIVE_RESULTS:
-                continue
             market = markets.get(signal.pair)
             if market and market.get("payout_percent") is not None:
                 signal.payout = float(market["payout_percent"])
     await asyncio.gather(*(update_payouts(source, group) for source, group in payout_groups.items()),
                          return_exceptions=True)
-    for signal in sigs:
-        if signal.pair.lower().endswith("_otc") and signal.payout < 80:
-            signal.result = "AVOID"
-    eligible = [s for s in sigs if s.result != "AVOID" and datetime.fromisoformat(s.entry) <= now]
+    eligible = [s for s in sigs if datetime.fromisoformat(s.entry) <= now]
     by_pair: dict[tuple[str, str], list[Signal]] = {}
     for s in eligible:
         source = broker or s.broker
@@ -1344,7 +1338,7 @@ def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | l
             filter_text = f"{sg.filter_rate * 100:.0f}" if sg.filter_rate else "-"
             agreement = f"{sg.ta_votes}/3" if sg.ta_votes else "-"
             low_otc_payout = sg.pair.lower().endswith("_otc") and sg.payout < 80
-            result = ICONS["AVOID"] if low_otc_payout or sg.result == "AVOID" else ICONS[sg.result]
+            result = ICONS.get(sg.result, "❓") + ("⚠️" if low_otc_payout else "")
             payout_label = f"⚠️{sg.payout:.0f}%" if low_otc_payout else f"{sg.payout:.0f}%"
             table.append(f"{pair_label:<13} {payout_label:>5} {model:<4} {filter_text:>2} {agreement:>4} {t:>5} {sg.side:<4} {result:<3}")
         lines.extend([f"⚡ {title} ⚡", LINE, "<pre>" + html.escape("\n".join(table)) + "</pre>", LINE])
@@ -1404,7 +1398,8 @@ def format_session_report(meta: dict | None, sigs: list[Signal]) -> str:
     for signal in entries:
         time_label = feed_to_display(datetime.fromisoformat(signal.entry)).strftime("%H:%M")
         pair = (signal.name or signal.pair).upper()
-        result_icon = ICONS["AVOID"] if signal.result == "AVOID" or (signal.pair.lower().endswith("_otc") and signal.payout < 80) else ICONS.get(signal.result, "❓")
+        low_otc_payout = signal.pair.lower().endswith("_otc") and signal.payout < 80
+        result_icon = ICONS.get(signal.result, "❓") + ("⚠️" if low_otc_payout else "")
         lines.append(f"□ M1 {pair} - {time_label} - {signal.side}  {result_icon}")
     lines += [LINE, f"🕊 {BOT_NAME}"]
     return "\n".join(lines)
