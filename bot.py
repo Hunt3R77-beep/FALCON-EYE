@@ -273,6 +273,7 @@ def result_markup(chat_id: int, has_sigs: bool) -> InlineKeyboardMarkup:
 
 def admin_manual_result_markup(chat_id: int, has_nonwinners: bool) -> InlineKeyboardMarkup:
     rows = [[btn("🧹 Remove Non-Winning Signals", "checker:removenonwins", "danger")]] if has_nonwinners else []
+    rows.append([btn("Back", "checker", "primary")])
     rows.append([btn("New List", "future", "success"), btn("Back to Home", "home", "primary")])
     return InlineKeyboardMarkup(rows)
 
@@ -2310,7 +2311,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(f"Check failed: {e}")
         return
     admin_manual_list = update.effective_user.id in accounts.ADMIN_IDS
-    has_nonwinners = admin_manual_list and any(signal.result not in ("WIN", "WIN1") for signal in sigs)
+    has_nonwinners = admin_manual_list
     extra = []
     awaiting_paste.discard(chat_id)
     checker_choice.pop(chat_id, None)

@@ -1309,9 +1309,15 @@ STRATEGY_RE = re.compile(r"\b(?:strategy|strat|model)\s*[:=\-]\s*(time(?:\s+of\s
 
 def _parse_strategy(text: str) -> str:
     match = STRATEGY_RE.search(unicodedata.normalize("NFKC", text))
-    if not match:
+    value = re.sub(r"\s+", "", match.group(1).lower()) if match else ""
+    if not value:
+        normalized = unicodedata.normalize("NFKC", text).lower()
+        for token, strategy in (("pulse", "pulse"), ("streak", "streak"), ("meanrev", "meanrev"),
+                                ("rsi", "rsi"), ("ema", "ema"), ("trend", "trend"),
+                                ("timeofday", "time"), ("tod", "time")):
+            if re.search(rf"\b{token}\b", normalized):
+                return strategy
         return "time"
-    value = re.sub(r"\s+", "", match.group(1).lower())
     return {"timeofday": "time", "meanreversion": "meanrev", "meanrev": "meanrev",
             "emacross": "ema"}.get(value, value)
 
