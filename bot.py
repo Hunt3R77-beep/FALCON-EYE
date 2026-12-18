@@ -631,15 +631,15 @@ async def run_feed_status(msg, session, refresh: bool = False) -> None:
     po_history = await pocket_option_history_progress(session, force=True)
     if po_history.get("available"):
         missing = po_history["missing"]
-        detail = ", ".join(f"{pair} ({days}/{po_history['required']}d)" for pair, days in missing[:8])
         history_lines = [
             "", "📚 POCKET OPTION HISTORY GATE",
             f"Ready: {po_history['ready']}/{po_history['total']} pairs · Required: {po_history['required']} trading days each",
             ("✅ All pairs meet the history requirement" if not missing and po_history["total"]
              else "🟢 Ready pairs can generate signals · remaining history builds in background"),
         ]
-        if detail:
-            history_lines.append(f"Needs more history: {detail}" + (f" · +{len(missing) - 8} more" if len(missing) > 8 else ""))
+        if missing:
+            history_lines.append("Pairs needing more history:")
+            history_lines.extend(f"• {pair} ({days}/{po_history['required']} days)" for pair, days in missing)
         if not po_history["total"]:
             history_lines.append("No Pocket Option pairs returned; access remains locked.")
     else:
