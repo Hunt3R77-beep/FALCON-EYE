@@ -271,6 +271,12 @@ def result_markup(chat_id: int, has_sigs: bool) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def admin_manual_result_markup(chat_id: int, has_nonwinners: bool) -> InlineKeyboardMarkup:
+    rows = [[btn("🧹 Remove Non-Winning Signals", "checker:removenonwins", "danger")]] if has_nonwinners else []
+    rows.append([btn("New List", "future", "success"), btn("Back to Home", "home", "primary")])
+    return InlineKeyboardMarkup(rows)
+
+
 def summary_markup(chat_id: int) -> InlineKeyboardMarkup:
     n = len(signals.list_saved(chat_id))
     return InlineKeyboardMarkup([
@@ -2041,6 +2047,17 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show(q, GEN_HEADER + "👉 Step 1: Select Broker:", STEP1_MARKUP)
     elif data == "checker":                           # from a signal list: summary as a NEW message
         await run_checker(q.message, chat_id, session)
+    elif data == "checker:removenonwins":
+        meta, saved = signals.load_active(chat_id)
+        if user.id not in accounts.ADMIN_IDS or not meta or not meta.get("admin_manual_list"):
+            await q.answer("This action is available for admin manual lists only.", show_alert=True)
+            return
+        kept = [s for s in saved if s.result in ("WIN", "WIN1")]
+        signals.update_active(chat_id, kept)
+        removed = len(saved) - len(kept)
+        extra = [f"Removed {removed} non-winning signal(s) at your request."]
+        text = signals.format_summary(meta, kept, extra)
+        await show(q, text, admin_manual_result_markup(chat_id, False), parse_mode="HTML")
     elif data == "checker:paste":
         independent_paste.add(chat_id)
         checker_choice.pop(chat_id, None)
@@ -2292,16 +2309,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as e:
         await update.message.reply_text(f"Check failed: {e}")
         return
-    admin_wins_only = (update.effective_user.id in accounts.ADMIN_IDS
-                       and any(signal.result in ("WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE") for signal in sigs))
+    admin_manual_list = update.effective_user.id in accounts.ADMIN_IDS
+    has_nonwinners = admin_manual_list and any(signal.result not in ("WIN", "WIN1") for signal in sigs)
     extra = []
-    if admin_wins_only:
-        checked_count = len(sigs)
-        sigs = [signal for signal in sigs if signal.result in ("WIN", "WIN1")]
-        removed = checked_count - len(sigs)
-        extra.append(f"ADMIN FILTER · {removed} non-winning signal(s) removed; showing winners only.")
-        if not sigs:
-            extra.append("No winning signals in this list.")
     awaiting_paste.discard(chat_id)
     checker_choice.pop(chat_id, None)
     entries = sorted(datetime.fromisoformat(x.entry) for x in sigs)
@@ -2313,13 +2323,15 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     meta = {"window": window}
     imported_meta = dict(meta, origin="pasted_external",
                          list_uid=f"external-{chat_id}-{uuid.uuid4().hex}",
-                         admin_wins_only=admin_wins_only)
+                         admin_manual_list=admin_manual_list)
     lid = signals.save_list(chat_id, sigs, imported_meta, activate=not preserve_active)
     extra.extend(await pnl_update(update.effective_user.id, lid, imported_meta, sigs, session))
     label = "POCKET OPTION" if sigs[0].broker == "pocket_option" else "QUOTEX"
-    await send_summary(update.message, chat_id,
-                       signals.format_summary(imported_meta, sigs, [f"BROKER: {label}", *extra]),
-                       controls=not preserve_active)
+    summary_text = signals.format_summary(imported_meta, sigs, [f"BROKER: {label}", *extra])
+    if admin_manual_list and not preserve_active:
+        await update.message.reply_text(summary_text, reply_markup=admin_manual_result_markup(chat_id, has_nonwinners), parse_mode="HTML")
+    else:
+        await send_summary(update.message, chat_id, summary_text, controls=not preserve_active)
     independent_paste.discard(chat_id)
 
 
@@ -2410,7 +2422,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|strat:(auto|time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|strat:(auto|time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3

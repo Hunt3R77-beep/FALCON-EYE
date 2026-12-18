@@ -1222,7 +1222,8 @@ def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | l
             filter_text = f"{sg.filter_rate * 100:.0f}" if sg.filter_rate else "-"
             agreement = f"{sg.ta_votes}/3" if sg.ta_votes else "-"
             result = ICONS[sg.result]
-            table.append(f"{pair_label:<13} {sg.payout:>3.0f}% {model:<4} {filter_text:>2} {agreement:>4} {t:>5} {sg.side:<4} {result:<3}")
+            payout_label = f"⚠️{sg.payout:.0f}%" if sg.payout < 80 else f"{sg.payout:.0f}%"
+            table.append(f"{pair_label:<13} {payout_label:>5} {model:<4} {filter_text:>2} {agreement:>4} {t:>5} {sg.side:<4} {result:<3}")
         lines.extend([f"⚡ {title} ⚡", LINE, "<pre>" + html.escape("\n".join(table)) + "</pre>", LINE])
         lines.append(LINE)
 
