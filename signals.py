@@ -662,11 +662,13 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                           market: str = "both", pairs: list[str] | None = None, progress=None,
                           min_conf: float | None = None, minutes: int | None = None, window=None,
                           min_payout: float | None = None, broker: str = "quotex",
-                          strategy_mode: str = "auto", list_limit: int | None = None):
+                          strategy_mode: str = "auto", list_limit: int | None = None,
+                          history_days_limit: int | None = None):
     """pairs=None -> Auto (all eligible pairs, up to AUTO_MAX_PAIRS); otherwise only those pairs.
     Window: explicit (start, end) in FEED tz, else the next `minutes` (or `hours`) minutes."""
     hours = hours or FUTURE_HOURS
     max_pairs = max_pairs or AUTO_MAX_PAIRS
+    history_days_limit = history_days_limit or MAX_HISTORY_DAYS
     list_limit = max(1, min(int(list_limit or MAX_LIST), 40))
     minimum_gap = max(3, MIN_GAP_MIN)
     strategy_names = ("time", "trend", "meanrev", "rsi", "ema", "streak", "pulse")
@@ -730,7 +732,11 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
 
     async def _load(pr):
         try:
-            return pr, await load_history(session, pr, MAX_HISTORY_DAYS, broker)
+            frame = await load_history(session, pr, history_days_limit, broker)
+            if frame is not None and not frame.empty:
+                cutoff = frame.index.max() - pd.Timedelta(days=history_days_limit)
+                frame = frame.loc[frame.index >= cutoff]
+            return pr, frame
         except Exception as e:
             return pr, e
 

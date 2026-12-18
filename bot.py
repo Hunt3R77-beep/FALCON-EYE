@@ -322,6 +322,16 @@ STEP1_MARKUP = InlineKeyboardMarkup([
     [btn("🔵 Quotex", "br:quotex", "primary"), btn("🟣 Pocket Option", "br:pocket_option", "success")],
     [btn("Back to Home", "home", "danger")],
 ])
+SCAN_MODE_MARKUP = InlineKeyboardMarkup([
+    [btn("🔎 Normal Scan", "scan:normal", "primary")],
+    [btn("💎 Pro Scan", "scan:pro", "success")],
+    [btn("Back", "future", "danger")],
+])
+PRO_MODE_MARKUP = InlineKeyboardMarkup([
+    [btn("🤖 Auto AI · Next 2 Hours", "pro:auto", "success")],
+    [btn("🛠 Manual", "pro:manual", "primary")],
+    [btn("Back", "scan:back", "danger")],
+])
 STEP_PAYOUT_MARKUP = InlineKeyboardMarkup([
     [btn("70%", "pay:70", "primary"), btn("75%", "pay:75", "primary")],
     [btn("80%", "pay:80", "success"), btn("90%", "pay:90", "success")],
@@ -452,6 +462,36 @@ def manual_time_text(st: dict) -> str:
             f"🕒 Times use {signals.tz_label()}.\n"
             f"Send START-END, for example: 22:30-23:10\n"
             f"Maximum window: {signals.MAX_WINDOW_MIN} minutes (end time is exclusive).")
+
+
+def quantity_text(st: dict) -> str:
+    return ("▬▬ SIGNAL QUANTITY ▬▬\n" + LINE + "\n"
+            f"🧠 SCAN: {st.get('scan_mode', 'NORMAL').upper()}\n"
+            "Choose how many qualified signals to include. Signals remain at least 3 minutes apart.")
+
+
+def quantity_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [btn("5 Signals", "qty:5", "primary"), btn("10 Signals", "qty:10", "success")],
+        [btn("15 Signals", "qty:15", "primary"), btn("20 Signals", "qty:20", "success")],
+        [btn("25 Signals", "qty:25", "primary"), btn("30 Signals", "qty:30", "success")],
+        [btn("Back", "back:quantity", "danger")],
+    ])
+
+
+def confidence_text(st: dict) -> str:
+    return ("▬▬ SELECT CONFIDENCE ▬▬\n" + LINE + "\n"
+            f"🌐 SELECTED PAIRS: {len(st.get('sel', []))}\n"
+            f"🕒 WINDOW: {st.get('window_label', 'Custom')}\n"
+            "Choose the minimum historical pattern confidence.")
+
+
+def confidence_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [btn("70%", "fc:70", "primary"), btn("75%", "fc:75", "success")],
+        [btn("80%", "fc:80", "primary"), btn("85%", "fc:85", "success")],
+        [btn("Back", "back:confidence", "danger")],
+    ])
 
 
 HELP_TEXT = (
@@ -1556,11 +1596,30 @@ def deep_analysis_text(done: int, total: int, pair: str | None, found: int, note
     )
 
 
+def pro_ai_progress_text(done: int, total: int, pair: str | None, found: int) -> str:
+    pct = int(done / total * 100) if total else 0
+    filled = min(10, pct * 10 // 100)
+    bar = "◼" * filled + "▱" * (10 - filled)
+    return (
+        "🤖 PRO AUTO AI SCAN\n"
+        f"💎 {total or 8} pairs · OTC + Real\n"
+        f"⏳ Scanning pair heatmap · {done}/{total}\n"
+        "✅ Same-minute patterns across 5–14 past days\n"
+        "✅ Trend, momentum and AI model scoring\n"
+        "✅ Keeping only the strongest lines\n"
+        "✅ Enforcing at least 3-minute spacing\n"
+        f"{bar} {pct}% · {found} candidates" +
+        (f"\nLatest pair: {pair.replace('_otc', ' OTC')}" if pair else "")
+    )
+
+
 async def run_future(message, chat_id: int, session, hours: int | None = None,
                      market: str = "both", status_msg=None, pairs: list[str] | None = None,
                      min_conf: float | None = None, minutes: int | None = None, window=None,
                      min_payout: float | None = None, broker: str = "quotex",
-                     strategy_mode: str = "auto", application=None, owner_id: int | None = None) -> None:
+                     strategy_mode: str = "auto", application=None, owner_id: int | None = None,
+                     max_list: int | None = None, max_pairs: int | None = None,
+                     pro_auto: bool = False, history_days_limit: int | None = None) -> None:
     if broker == "pocket_option":
         start_pocket_option_history_warmup(session)
         try:
@@ -1583,19 +1642,20 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
                 except Exception:
                     await message.reply_text(text)
                 return
-            if pairs is None and len(ready_pairs) > signals.AUTO_MAX_PAIRS:
+            pair_cap = max_pairs or signals.AUTO_MAX_PAIRS
+            if pairs is None and len(ready_pairs) > pair_cap:
                 all_ready = ready_pairs
-                half = signals.AUTO_MAX_PAIRS // 2
+                half = pair_cap // 2
                 otc_ready = [pair for pair in ready_pairs if pair.endswith("_otc")]
                 real_ready = [pair for pair in ready_pairs if not pair.endswith("_otc")]
                 if market == "both":
-                    ready_pairs = otc_ready[:signals.AUTO_MAX_PAIRS - half] + real_ready[:half]
+                    ready_pairs = otc_ready[:pair_cap - half] + real_ready[:half]
                     selected_ready = set(ready_pairs)
-                    if len(ready_pairs) < signals.AUTO_MAX_PAIRS:
+                    if len(ready_pairs) < pair_cap:
                         remaining = [pair for pair in all_ready if pair not in selected_ready]
-                        ready_pairs.extend(remaining[:signals.AUTO_MAX_PAIRS - len(ready_pairs)])
+                        ready_pairs.extend(remaining[:pair_cap - len(ready_pairs)])
                 else:
-                    ready_pairs = ready_pairs[:signals.AUTO_MAX_PAIRS]
+                    ready_pairs = ready_pairs[:pair_cap]
             pairs = ready_pairs
         except Exception:
             log.exception("Pocket Option ready-history check failed")
@@ -1606,8 +1666,9 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
             except Exception:
                 await message.reply_text(text)
             return
-    wait = deep_analysis_text(0, 0, None, 0,
-                              "Loading history only for selected pairs; first fetch may take longer.")
+    wait = (pro_ai_progress_text(0, 0, None, 0) if pro_auto else
+            deep_analysis_text(0, 0, None, 0,
+                               "Loading history only for selected pairs; first fetch may take longer."))
     if status_msg is not None:
         await status_msg.edit_text(wait)
         status = status_msg
@@ -1620,9 +1681,12 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
         while True:
             await asyncio.sleep(8)
             try:
-                await status.edit_text(deep_analysis_text(
-                    progress_state["done"], progress_state["total"], progress_state["pair"],
-                    progress_state["found"], "Still fetching selected-pair history and analyzing candles."))
+                heartbeat_text = (pro_ai_progress_text(progress_state["done"], progress_state["total"],
+                                                       progress_state["pair"], progress_state["found"])
+                                  if pro_auto else deep_analysis_text(
+                                      progress_state["done"], progress_state["total"], progress_state["pair"],
+                                      progress_state["found"], "Still fetching selected-pair history and analyzing candles."))
+                await status.edit_text(heartbeat_text)
             except Exception:
                 pass
 
@@ -1634,13 +1698,16 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
         if done < total and now_t - last_edit[0] < PROGRESS_EDIT_SECONDS:
             return                                   # skip: avoid Telegram flood limits
         last_edit[0] = now_t
-        await status.edit_text(deep_analysis_text(done, total, pair, found))
+        await status.edit_text(pro_ai_progress_text(done, total, pair, found) if pro_auto else
+                               deep_analysis_text(done, total, pair, found))
 
     try:
         text, sigs, meta = await signals.generate_future(session, hours, market=market, pairs=pairs,
                                                          progress=progress, min_conf=min_conf,
                                                          minutes=minutes, window=window, min_payout=min_payout,
-                                                         broker=broker, strategy_mode=strategy_mode)
+                                                         broker=broker, strategy_mode=strategy_mode,
+                                                         list_limit=max_list, max_pairs=max_pairs,
+                                                         history_days_limit=history_days_limit)
         if sigs:
             owner_id = owner_id or chat_id
             owner_name = accounts.get(owner_id).get("name") or str(owner_id)
@@ -1904,11 +1971,15 @@ async def show(q, text: str, markup, parse_mode: str | None = None) -> None:
 async def generate_from_state(q, session, st: dict, application, owner_id: int,
                               hours: int | None = None, minutes: int | None = None, window=None) -> None:
     pairs = None if st["mode"] == "auto" else sorted(st["sel"])
+    pro_auto = st.get("scan_mode") == "pro_auto"
     await run_future(q.message, q.message.chat_id, session, hours, st["market"],
-                     status_msg=q.message, pairs=pairs, min_conf=None, minutes=minutes,
+                     status_msg=q.message, pairs=pairs, minutes=minutes,
                       min_payout=st.get("minp"), broker=st.get("broker", "quotex"),
                       strategy_mode=st.get("strategy", "auto"),
-                       application=application, owner_id=owner_id, window=window)
+                       application=application, owner_id=owner_id, window=window,
+                       min_conf=st.get("confidence"), max_list=st.get("quantity"),
+                       max_pairs=8 if pro_auto else None, pro_auto=pro_auto,
+                       history_days_limit=14 if pro_auto else None)
 
 
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2228,7 +2299,24 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         flow[chat_id] = {"broker": broker}
         await show(q, GEN_HEADER + f"BROKER: {'POCKET OPTION' if broker == 'pocket_option' else 'QUOTEX'}\n"
-                   "👉 Step 2: Select minimum payout:", STEP_PAYOUT_MARKUP)
+                   "👉 Choose a scan type:", SCAN_MODE_MARKUP)
+    elif data == "scan:back":
+        await show(q, GEN_HEADER + f"BROKER: {'POCKET OPTION' if (st or {}).get('broker') == 'pocket_option' else 'QUOTEX'}\n"
+                   "👉 Choose a scan type:", SCAN_MODE_MARKUP)
+    elif data == "scan:normal":
+        await show(q, GEN_HEADER + "NORMAL SCAN\n👉 Step 2: Select minimum payout:", STEP_PAYOUT_MARKUP)
+    elif data == "scan:pro":
+        await show(q, GEN_HEADER + "PRO SCAN\nChoose Auto AI or set up a manual scan:", PRO_MODE_MARKUP)
+    elif data == "pro:auto":
+        st.update({"scan_mode": "pro_auto", "market": "both", "minp": MIN_PAYOUT,
+                   "mode": "auto", "strategy": "auto", "sel": set(), "page": 0})
+        await show(q, "💎 PRO AUTO AI\n" + LINE + "\n"
+                   "Scanning the strongest open OTC and real pairs for the next two hours.\n"
+                   "Choose the number of signals for the list:", quantity_markup())
+    elif data == "pro:manual":
+        st["scan_mode"] = "pro_manual"
+        st["minp"] = 0
+        await show(q, "💎 PRO MANUAL\nChoose the market type for pair selection:", STEP_MARKET_MARKUP)
     elif data.startswith("pay:"):
         try:
             minp = float(data.split(":", 1)[1])
@@ -2240,6 +2328,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         st["minp"] = minp
         broker = st["broker"]
+        st["scan_mode"] = "normal"
         await show(q, GEN_HEADER + f"BROKER: {'POCKET OPTION' if broker == 'pocket_option' else 'QUOTEX'}\n"
                    f"PAYOUT FILTER: >= {minp:.0f}% · applies to OTC and Real pairs\n"
                    "👉 Step 3: Select Market Type:", STEP_MARKET_MARKUP)
@@ -2249,7 +2338,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await show(q, GEN_HEADER + "👉 Step 1: Select Broker:", STEP1_MARKUP)
         else:
             await show(q, GEN_HEADER + f"BROKER: {'POCKET OPTION' if broker == 'pocket_option' else 'QUOTEX'}\n"
-                       "👉 Step 2: Select minimum payout:", STEP_PAYOUT_MARKUP)
+                       "👉 Choose a scan type:", SCAN_MODE_MARKUP)
     elif data == "brokerback":
         flow.pop(chat_id, None)
         await show(q, GEN_HEADER + "👉 Step 1: Select Broker:", STEP1_MARKUP)
@@ -2288,12 +2377,18 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await show(q, GEN_HEADER + f"Couldn't load {broker.replace('_', ' ').title()} markets. Please try again.", STEP_MARKET_MARKUP)
             return
         elig = signals.eligible_pairs(open_m, market, minp)
+        scan_mode = (st or {}).get("scan_mode", "normal")
         flow[chat_id] = st = {"broker": broker, "market": market, "mode": "auto", "page": 0, "sel": set(), "minp": minp,
-                              "strategy": "auto",
+                              "strategy": "auto", "scan_mode": scan_mode,
                               "elig": [m["symbol"] for m in elig],
                               "pay": {m["symbol"]: signals._payout(m) for m in elig}}
         if elig:
-            await show(q, strategy_text(st), STEP_STRATEGY_MARKUP)
+            if scan_mode == "pro_manual":
+                st["mode"] = "manual"
+                st["sel"] = set()
+                await show(q, manual_text(st), manual_markup(st))
+            else:
+                await show(q, strategy_text(st), STEP_STRATEGY_MARKUP)
         else:
             rows = [[btn("Change Payout Filter", "payoutback", "primary")],
                     [btn("Back", "future", "danger")]]
@@ -2327,14 +2422,41 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         else:
             await show(q, step2_text(st), STEP2_MARKUP)
     elif data.startswith("fc:"):                      # confidence chosen
-        st.pop("conf", None)                            # legacy button: filters are automatic now
-        await show_time_window(q, st)
+        if st.get("scan_mode") == "pro_manual":
+            st["confidence"] = int(data.split(":", 1)[1])
+            await show(q, "💎 PRO MANUAL\nChoose the number of signals:", quantity_markup())
+        else:
+            await show_time_window(q, st)
     elif data == "fmt":                               # custom start-end
         st["await_window"] = True
         await show(q, manual_time_text(st), InlineKeyboardMarkup([[btn("Back", "fsp", "danger")]]))
     elif data.startswith("fh:"):
-        await generate_from_state(q, session, st, context.application, user.id,
-                                  minutes=int(data.split(":", 1)[1]))
+        minutes = int(data.split(":", 1)[1])
+        st["window_minutes"] = minutes
+        st.pop("window", None)
+        st["window_label"] = f"{minutes} minutes"
+        if st.get("scan_mode") == "pro_manual":
+            await show(q, confidence_text(st), confidence_markup())
+        else:
+            await generate_from_state(q, session, st, context.application, user.id,
+                                      minutes=minutes)
+    elif data.startswith("qty:"):
+        st["quantity"] = int(data.split(":", 1)[1])
+        if st.get("scan_mode") == "pro_auto":
+            await generate_from_state(q, session, st, context.application, user.id,
+                                      hours=2)
+        else:
+            await generate_from_state(q, session, st, context.application, user.id,
+                                      minutes=st.get("window_minutes"), window=st.get("window"))
+    elif data == "back:quantity":
+        if st.get("scan_mode") == "pro_auto":
+            await show(q, "PRO SCAN\nChoose Auto AI or Manual:", PRO_MODE_MARKUP)
+        elif st.get("scan_mode") == "pro_manual":
+            await show(q, confidence_text(st), confidence_markup())
+        else:
+            await show_time_window(q, st)
+    elif data == "back:confidence":
+        await show_time_window(q, st)
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2414,11 +2536,16 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         st["await_window"] = False
         if note:
             await update.message.reply_text(f"ℹ️ {note}")
-        pairs = None if st["mode"] == "auto" else sorted(st["sel"])
-        await run_future(update.message, chat_id, session, None, st["market"], pairs=pairs,
-                         window=win, min_payout=st.get("minp"),
-                         broker=st.get("broker", "quotex"), strategy_mode=st.get("strategy", "auto"),
-                         application=context.application, owner_id=update.effective_user.id)
+        st["window"] = win
+        st["window_label"] = text_in
+        if st.get("scan_mode") == "pro_manual":
+            await update.message.reply_text(confidence_text(st), reply_markup=confidence_markup())
+        else:
+            pairs = None if st["mode"] == "auto" else sorted(st["sel"])
+            await run_future(update.message, chat_id, session, None, st["market"], pairs=pairs,
+                             window=win, min_payout=st.get("minp"),
+                             broker=st.get("broker", "quotex"), strategy_mode=st.get("strategy", "auto"),
+                             application=context.application, owner_id=update.effective_user.id)
         return
     if chat_id in awaiting_paste and chat_id not in checker_choice:
         await update.message.reply_text("Choose the broker first using /checker.")
@@ -2552,7 +2679,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|strat:(time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|scan:(normal|pro|back)|pro:(auto|manual)|back:(quantity|confidence)|qty:(5|10|15|20|25|30)|payoutback|brokerback|strategyback|strat:(time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
