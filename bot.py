@@ -316,6 +316,7 @@ STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
     [btn("↩️ Mean Reversion", "strat:meanrev", "primary")],
     [btn("📊 RSI", "strat:rsi", "primary"), btn("📈 EMA Cross", "strat:ema", "primary")],
     [btn("🕯 Candle Streak", "strat:streak", "primary")],
+    [btn("⚡ Pulse · Supertrend 10/3", "strat:pulse", "success")],
     [btn("Back to Market", "strategyback", "danger")],
 ])
 
@@ -346,7 +347,7 @@ def step2_text(st: dict) -> str:
 def strategy_label(mode: str) -> str:
     return {"auto": "AUTO (AI) · ALL STRATEGIES", "time": "TIME OF DAY",
             "trend": "TREND", "meanrev": "MEAN REVERSION", "rsi": "RSI",
-            "ema": "EMA CROSS", "streak": "CANDLE STREAK"}.get(mode, "AUTO (AI)")
+            "ema": "EMA CROSS", "streak": "CANDLE STREAK", "pulse": "PULSE · SUPERTREND 10/3"}.get(mode, "AUTO (AI)")
 
 
 def strategy_text(st: dict) -> str:
@@ -2110,7 +2111,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                    STEP_MARKET_MARKUP)
     elif data.startswith("strat:"):
         strategy = data.split(":", 1)[1]
-        if not st or strategy not in ("auto", "time", "trend", "meanrev", "rsi", "ema", "streak"):
+        if not st or strategy not in ("auto", "time", "trend", "meanrev", "rsi", "ema", "streak", "pulse"):
             await q.answer("Unknown strategy", show_alert=True)
             return
         st["strategy"] = strategy
@@ -2409,7 +2410,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|strat:(auto|time|trend|meanrev|rsi|ema|streak)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|strat:(auto|time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3

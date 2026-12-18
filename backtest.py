@@ -249,6 +249,30 @@ def sig_meanrev(df: pd.DataFrame, period: int = 14, lo: float = 30, hi: float = 
     return out
 
 
+def sig_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0) -> pd.Series:
+    """Pulse: Supertrend direction, +1 green/up and -1 red/down."""
+    high, low, close = df["high"], df["low"], df["close"]
+    previous_close = close.shift(1)
+    tr = pd.concat([high-low, (high-previous_close).abs(), (low-previous_close).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
+    midpoint = (high + low) / 2
+    upper = midpoint + multiplier * atr
+    lower = midpoint - multiplier * atr
+    final_upper, final_lower = upper.copy(), lower.copy()
+    direction = pd.Series(1, index=df.index, dtype=int)
+    for i in range(1, len(df)):
+        if pd.isna(atr.iloc[i]):
+            continue
+        final_upper.iloc[i] = upper.iloc[i] if (upper.iloc[i] < final_upper.iloc[i-1] or close.iloc[i-1] > final_upper.iloc[i-1]) else final_upper.iloc[i-1]
+        final_lower.iloc[i] = lower.iloc[i] if (lower.iloc[i] > final_lower.iloc[i-1] or close.iloc[i-1] < final_lower.iloc[i-1]) else final_lower.iloc[i-1]
+        if direction.iloc[i-1] > 0:
+            direction.iloc[i] = -1 if close.iloc[i] < final_lower.iloc[i] else 1
+        else:
+            direction.iloc[i] = 1 if close.iloc[i] > final_upper.iloc[i] else -1
+    direction.iloc[:period*3] = 0
+    return direction
+
+
 def sig_stoch(df: pd.DataFrame, period: int = 14, smooth: int = 3,
               lo: float = 20, hi: float = 80) -> pd.Series:
     low = df["low"].rolling(period).min()
