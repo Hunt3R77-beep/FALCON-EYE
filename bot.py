@@ -881,7 +881,7 @@ def top_falcons_text() -> str:
         key = (broker, item.get("pair", ""), entry.isoformat(), item.get("side", ""))
         result = item.get("result") or "PENDING"
         user_outcomes = outcomes.setdefault(str(uid), {})
-        settled_codes = {"WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE"}
+        settled_codes = {"WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE", "DOJI"}
         if user_outcomes.get(key) in settled_codes and result not in settled_codes:
             return
         user_outcomes[key] = result
@@ -918,7 +918,7 @@ def top_falcons_text() -> str:
         codes = list(items.values())
         wins = sum(code in ("WIN", "WIN1") for code in codes)
         losses = sum(code in ("LOSS", "LOSS_TIE") for code in codes)
-        ties = sum(code == "TIE" for code in codes)
+        ties = sum(code in ("TIE", "DOJI") for code in codes)
         total = len(codes)
         settled = wins + losses
         pending = total - settled - ties
@@ -936,7 +936,7 @@ def top_falcons_text() -> str:
         username = "@" + row["username"] if row["username"] else "username not recorded yet"
         lines += [f"\n{rank}. 👻 {row['name']}  {username}",
                   f"📊 Total: {row['total']} · Win rate: {row['rate']:.1f}%",
-                  f"✅ Wins: {row['wins']} · ❌ Losses: {row['losses']} · ➖ Ties: {row['ties']} · ⏳ Pending: {row['pending']}",
+                  f"✅ Wins: {row['wins']} · ❌ Losses: {row['losses']} · 💢 Dojis: {row['ties']} · ⏳ Pending: {row['pending']}",
                   f"🆔 Telegram ID: {row['uid']}"]
     if not ranked:
         lines += ["\nNo recorded signals for today yet."]
@@ -1242,7 +1242,7 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         result_sticker_key = {
             "WIN": "direct_win", "WIN1": "mtg_win", "TIE": "tie",
-            "LOSS_TIE": "tie", "LOSS": "lose",
+            "DOJI": "tie", "LOSS_TIE": "tie", "LOSS": "lose",
         }.get(code)
         result_sticker = live.LIVE_STICKERS.get(result_sticker_key or "")
         if result_sticker:
@@ -1779,7 +1779,7 @@ async def auto_results_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         signals.update_saved_list(chat_id, list_uid, sigs)
     except Exception:
         log.exception("Automatic result check failed for list %s", list_uid)
-    settled = {"WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE"}
+    settled = {"WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE", "DOJI"}
     if any(item.result not in settled for item in sigs):
         schedule_auto_results(context.application, chat_id, meta, attempt + 1, delay=30)
         return
@@ -1811,7 +1811,7 @@ async def maybe_send_future_session_report(bot, chat_id: int, meta: dict | None,
     """Post a generated-list report once, after every signal has a final result."""
     if not meta or meta.get("origin") != "bot_generated" or not meta.get("list_uid"):
         return False
-    settled = {"WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE"}
+    settled = {"WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE", "DOJI"}
     if not sigs or any(signal.result not in settled for signal in sigs):
         return False
     acct = accounts.get(chat_id)
@@ -2212,7 +2212,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         errors = []
         groups = {}
         for signal in sigs:
-            if signal.result in ("WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE"):
+            if signal.result in ("WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE", "DOJI"):
                 continue
             groups.setdefault((signal.broker or "quotex", signal.pair), []).append(signal)
         for (broker, pair), group in groups.items():

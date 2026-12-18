@@ -769,7 +769,12 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                             continue
                         wanted = 1 if side == "CALL" else -1
                         consistency = float((observations == wanted).mean())
-                        votes = slot_votes.setdefault(minute, {}).setdefault(side, {})
+                        # Trend keeps its original historical score, while its
+                        # emitted direction is reversed for Quotex only.
+                        signal_side = side
+                        if strategy == "trend" and str(broker).strip().lower() == "quotex":
+                            signal_side = "PUT" if side == "CALL" else "CALL"
+                        votes = slot_votes.setdefault(minute, {}).setdefault(signal_side, {})
                         if strategy in strat_diag:
                             strat_diag[strategy]["votes"] += 1
                         previous = votes.get(strategy)
@@ -1216,8 +1221,9 @@ def list_label(l: dict) -> str:
 
 # ---------- checking (direct + 1 martingale step) ----------
 ACTIVE_RESULTS = ("PENDING", "NO DATA", "MTG_WAIT")
-ICONS = {"WIN": "✅", "WIN1": "✅¹", "LOSS": "❌", "LOSS_TIE": "❌", "TIE": "➖",
-         "PENDING": "⏳", "MTG_WAIT": "⏳¹", "NO DATA": "❓", "AVOID": "⚠️"}
+ICONS = {"WIN": "✅", "WIN1": "✅¹", "LOSS": "❌", "LOSS_TIE": "❌",
+         "TIE": "DOJI 💢", "DOJI": "DOJI 💢", "PENDING": "⏳",
+         "MTG_WAIT": "⏳¹", "NO DATA": "❓", "AVOID": "⚠️"}
 
 
 def _dir_at(df, key):
@@ -1229,14 +1235,14 @@ def _dir_at(df, key):
 def evaluate(s: Signal, df, now: datetime) -> str:
     """WIN = won on the entry candle. WIN1 = lost it, won the NEXT candle (MTG 1).
     LOSS = lost both. LOSS_TIE = lost the first, the MTG candle was a doji (refunded).
-    MTG_WAIT = lost the first, MTG candle not closed yet. TIE = first candle was a doji."""
+    MTG_WAIT = lost the first, MTG candle not closed yet. DOJI ends the signal on the entry candle."""
     shift = timedelta(0) if CANDLE_TIME_IS_OPEN else timedelta(minutes=1)
     entry = datetime.fromisoformat(s.entry)
     d0 = _dir_at(df, pd.Timestamp(entry + shift))
     if d0 is None:
         return "NO DATA"
     if d0 == 0:
-        return "TIE"
+        return "DOJI"
     want = 1 if s.side == "CALL" else -1
     if d0 == want:
         return "WIN"
@@ -1255,6 +1261,8 @@ async def check_signals(session, sigs: list[Signal], broker: str | None = None) 
     # Older lists stored AVOID as the result. Restore them to pending so checker
     # can record the actual candle outcome while the payout warning stays separate.
     for signal in sigs:
+        if signal.result == "TIE":
+            signal.result = "DOJI"
         if signal.result == "AVOID":
             signal.result = "PENDING"
     payout_groups: dict[str, list[Signal]] = {}
@@ -1300,7 +1308,7 @@ def net_units(s: Signal) -> float | None:
         return None
     p = s.payout / 100
     return {"WIN": p, "WIN1": -1 + MTG_MULT * p, "LOSS": -(1 + MTG_MULT),
-            "LOSS_TIE": -1.0, "TIE": 0.0}.get(s.result)
+            "LOSS_TIE": -1.0, "TIE": 0.0, "DOJI": 0.0}.get(s.result)
 
 
 def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | list = ()) -> str:
@@ -1314,15 +1322,15 @@ def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | l
     cnt = lambda *codes: sum(s.result in codes for s in sigs)
     wins = sum(s.result in ("WIN", "WIN1") and not (s.pair.lower().endswith("_otc") and s.payout < 80) for s in sigs)
     losses = sum(s.result in ("LOSS", "LOSS_TIE") and not (s.pair.lower().endswith("_otc") and s.payout < 80) for s in sigs)
-    pending, ties, nodata = cnt("PENDING", "MTG_WAIT"), cnt("TIE"), cnt("NO DATA")
+    pending, dojis, nodata = cnt("PENDING", "MTG_WAIT"), cnt("DOJI", "TIE"), cnt("NO DATA")
     avoids = sum(s.result == "AVOID" or (s.pair.lower().endswith("_otc") and s.payout < 80) for s in sigs)
     totals = f"Total: {len(sigs)}  |  Wins: {wins}  |  Losses: {losses}"
     if avoids:
         totals += f" | Avoid: {avoids}"
     if pending:
         totals += f" | Pending: {pending}"
-    if ties:
-        totals += f" | Ties: {ties}"
+    if dojis:
+        totals += f" | Dojis: {dojis}"
     if nodata:
         totals += f" | No data: {nodata}"
 
@@ -1353,7 +1361,7 @@ def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | l
     section("OTC MARKETS", [s for s in sigs if s.pair.endswith("_otc")])
     section("REAL MARKETS", [s for s in sigs if not s.pair.endswith("_otc")])
 
-    settled = [s for s in sigs if s.result in ("WIN", "WIN1", "LOSS", "LOSS_TIE") and not (s.pair.lower().endswith("_otc") and s.payout < 80)]
+    settled = [s for s in sigs if s.result in ("WIN", "WIN1", "LOSS", "LOSS_TIE", "DOJI", "TIE") and not (s.pair.lower().endswith("_otc") and s.payout < 80)]
     if settled and SHOW_STATS:
         direct = sum(s.result == "WIN" and not (s.pair.lower().endswith("_otc") and s.payout < 80) for s in sigs)
         mtg_w = sum(s.result == "WIN1" and not (s.pair.lower().endswith("_otc") and s.payout < 80) for s in sigs)
@@ -1390,7 +1398,7 @@ def format_session_report(meta: dict | None, sigs: list[Signal]) -> str:
     losses = sum(s.result in ("LOSS", "LOSS_TIE") and eligible(s) for s in entries)
     direct = sum(s.result == "WIN" and eligible(s) for s in entries)
     mtg = sum(s.result == "WIN1" and eligible(s) for s in entries)
-    ties = sum(s.result == "TIE" and eligible(s) for s in entries)
+    dojis = sum(s.result in ("DOJI", "TIE") and eligible(s) for s in entries)
     avoids = sum(s.result == "AVOID" or (s.pair.lower().endswith("_otc") and s.payout < 80) for s in entries)
     settled = wins + losses
     brokers = {s.broker for s in entries}
@@ -1398,7 +1406,7 @@ def format_session_report(meta: dict | None, sigs: list[Signal]) -> str:
     lines = [f"▬▬ {BOT_NAME.upper()} SESSION REPORT ▬▬", f"BROKER: {broker_label}", LINE,
              f"📅 - {feed_to_display(start):%Y-%m-%d}",
              f"⏱ {feed_to_display(start):%H:%M} - {feed_to_display(end):%H:%M} {tz_label()}", LINE,
-             f"Total: {len(entries)} | Wins: {wins} | Losses: {losses}" + (f" | Avoid: {avoids}" if avoids else "") + (f" | Ties: {ties}" if ties else ""),
+             f"Total: {len(entries)} | Wins: {wins} | Losses: {losses}" + (f" | Avoid: {avoids}" if avoids else "") + (f" | Dojis: {dojis}" if dojis else ""),
              f"🎯 Win rate: {wins / settled * 100:.1f}% incl. MTG 1 · {direct / settled * 100:.1f}% direct" if settled else "🎯 Win rate: n/a",
              f"✅ Direct wins {direct} · ✅¹ MTG 1 wins {mtg}", LINE]
     for signal in entries:

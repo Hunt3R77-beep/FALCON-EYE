@@ -176,7 +176,7 @@ def tally(sess: dict) -> dict:
     losses = res.count("LOSS") + res.count("LOSS_TIE")
     return {"done": len(res), "total": sum(i["status"] == "sent" for i in sess["items"]),
             "wins": wins, "losses": losses, "direct": res.count("WIN"), "mtg": res.count("WIN1"),
-            "ties": res.count("TIE"), "nodata": res.count("NO DATA"),
+            "ties": res.count("TIE") + res.count("DOJI"), "nodata": res.count("NO DATA"),
             "skipped": sum(i["status"] in ("missed", "failed", "cancelled") for i in sess["items"])}
 
 
@@ -185,7 +185,8 @@ def _rate(num: int, den: int) -> str:
 
 
 RESULT_LABEL = {"WIN": "✅ DIRECT WIN", "WIN1": "✅ MTG WIN · STEP 1", "LOSS": "❌ LOSS · BOTH STEPS",
-                "LOSS_TIE": "🟡 MTG TIE · REFUND ON STEP 1", "TIE": "🟡 TIE · REFUNDED",
+                "LOSS_TIE": "🟡 MTG TIE · REFUND ON STEP 1", "TIE": "💢 DOJI",
+                "DOJI": "💢 DOJI · NO MARTINGALE",
                 "NO DATA": "❓ RESULT UNAVAILABLE"}
 
 
@@ -240,7 +241,7 @@ def format_report(sess: dict) -> str:
     settled = t["wins"] + t["losses"]
     head = f"Total: {t['total']} | Wins: {t['wins']} | Losses: {t['losses']}"
     if t["ties"]:
-        head += f" | Ties: {t['ties']}"
+        head += f" | Dojis: {t['ties']}"
     if t["nodata"]:
         head += f" | No result: {t['nodata']}"
     lines = [f"▬▬ {signals.BOT_NAME.upper()} SESSION REPORT ▬▬", signals.LINE,

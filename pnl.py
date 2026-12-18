@@ -31,7 +31,7 @@ DB = storage.file_path("PNL_DB", "pnl_db.json")
 START = float(os.getenv("PNL_START_BALANCE", "100"))
 STAKE = float(os.getenv("PNL_STAKE", "1"))
 MULT = float(os.getenv("PNL_MTG_MULT", "2"))
-SETTLED = ("WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE")
+SETTLED = ("WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE", "DOJI")
 STALE_MINUTES = int(os.getenv("PNL_STALE_MINUTES", "30"))   # unresolved this long after entry: skip, do not block
 EPS = 1e-9
 
@@ -213,8 +213,8 @@ def replay(a: dict) -> dict:
             if r == "WIN":
                 net, out, icon = round(s1 * p, 2), "W", "✅"
                 row["direct"] += 1
-            elif r == "TIE":
-                net, out, icon = 0.0, "T", "➖"
+            elif r in ("TIE", "DOJI"):
+                net, out, icon = 0.0, "T", "💢" if r == "DOJI" else "➖"
             else:                                   # entry candle lost -> martingale step
                 s2 = s2_plan
                 if r == "WIN1" and s2 > 0:

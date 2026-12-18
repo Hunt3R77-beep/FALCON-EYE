@@ -150,7 +150,8 @@ def render_signal_chart(df: pd.DataFrame, item: dict, session: dict, result: boo
     result_label, result_color = {
         "WIN": ("DIRECT WIN", TEAL), "WIN1": ("MTG WIN · STEP 1", TEAL),
         "LOSS": ("LOSS", PINK), "LOSS_TIE": ("MTG TIE · REFUND", GOLD),
-        "TIE": ("TIE · REFUND", GOLD), "NO DATA": ("RESULT UNAVAILABLE", MUTED),
+        "TIE": ("DOJI 💢", GOLD), "DOJI": ("DOJI 💢 · NO MTG", GOLD),
+        "NO DATA": ("RESULT UNAVAILABLE", MUTED),
     }.get(result_code, ("RESULT PENDING", MUTED))
 
     d.rounded_rectangle(box(5, 5, 1994, 1120), radius=int(28*layout_scale), outline=CYAN, width=max(2,int(4*layout_scale)))
@@ -256,7 +257,7 @@ def render_signal_chart(df: pd.DataFrame, item: dict, session: dict, result: boo
                         outline=accent, width=1)
     d.text(xy(712,48), "▲ CALL" if side == "CALL" else "▼ PUT", font=f_section, fill=accent, anchor="mt")
     if result:
-        outcome_candles = {"WIN": 1, "TIE": 1, "WIN1": 2, "LOSS_TIE": 2, "LOSS": 2}
+        outcome_candles = {"WIN": 1, "TIE": 1, "DOJI": 1, "WIN1": 2, "LOSS_TIE": 2, "LOSS": 2}
         marker_time = entry_time + pd.Timedelta(minutes=outcome_candles.get(result_code, 1) - 1)
         marker_candidates = [i for i, stamp in enumerate(data.index) if pd.Timestamp(stamp) == marker_time]
         marker_label, marker_color = result_label, result_color
