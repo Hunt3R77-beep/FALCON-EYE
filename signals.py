@@ -1060,6 +1060,27 @@ def load_active(chat_id: int):
     return None, []
 
 
+def load_saved_list(chat_id: int, list_id: int):
+    c = _chat(_db(), chat_id)
+    for item in c["lists"]:
+        if item["id"] == list_id:
+            return item, [Signal(**x) for x in item.get("signals", [])]
+    return None, []
+
+
+def update_saved_list_by_id(chat_id: int, list_id: int, sigs: list[Signal]) -> bool:
+    db = _db()
+    c = _chat(db, chat_id)
+    for item in c["lists"]:
+        if item["id"] == list_id:
+            item["signals"] = [asdict(x) for x in sigs]
+            _record_learning(sigs)
+            db[str(chat_id)] = c
+            _write(db)
+            return True
+    return False
+
+
 def load_list(chat_id: int) -> list[Signal]:
     return load_active(chat_id)[1]
 
