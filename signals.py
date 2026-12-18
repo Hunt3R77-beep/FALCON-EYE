@@ -818,6 +818,12 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
 
     def fits(c) -> bool:
         tc = datetime.fromisoformat(c.entry)
+        # Pulse is a continuous Supertrend direction, so multiple pairs can
+        # legitimately qualify for the same entry minute. Keep one per pair,
+        # but do not let the global spacing rule collapse Pulse to one pair.
+        if c.strategy == "pulse":
+            return all(x.pair != c.pair or abs((tc - datetime.fromisoformat(x.entry)).total_seconds()) >= MIN_GAP_MIN * 60
+                       for x in chosen)
         return all(abs((tc - datetime.fromisoformat(x.entry)).total_seconds()) >= MIN_GAP_MIN * 60 for x in chosen)
 
     for candidate in cands:
