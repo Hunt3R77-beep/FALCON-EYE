@@ -694,6 +694,9 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
         ranked = sorted(selected, key=lambda m: (-_payout(m), m["symbol"]))
     else:
         ranked = ranked[:max_pairs]
+    if strategy_mode == "pulse":
+        # Pulse runs on the three best currently eligible pairs by payout.
+        ranked = sorted(ranked, key=lambda item: (-_payout(item), item["symbol"]))[:3]
     if not ranked:
         return no_pairs_message(open_m, market, mp), [], None
     payouts = {m["symbol"]: _payout(m, DEFAULT_PAYOUT) for m in ranked}
