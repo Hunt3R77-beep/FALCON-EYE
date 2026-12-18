@@ -188,6 +188,21 @@ async def scan(context: ContextTypes.DEFAULT_TYPE) -> None:
         log.exception("Feed/market check failed")
         return
 
+    # Keep unresolved Pulse entries aligned to the latest Supertrend once per minute.
+    try:
+        for raw_chat_id in signals._db():
+            if not str(raw_chat_id).lstrip("-").isdigit():
+                continue
+            chat_id = int(raw_chat_id)
+            meta, active = signals.load_active(chat_id)
+            if not active or not any(s.strategy == "pulse" and s.result in ("PENDING", "NO DATA", "MTG_WAIT") for s in active):
+                continue
+            changed = await refresh_pulse_directions(session, active)
+            if changed:
+                signals.update_active(chat_id, active)
+    except Exception:
+        log.exception("Periodic Pulse Supertrend sync failed")
+
     targets: dict[str, set[int]] = {}
     for sym, chats in watchlist.items():
         if sym in open_m and chats:
@@ -283,7 +298,6 @@ def summary_markup(chat_id: int) -> InlineKeyboardMarkup:
     n = len(signals.list_saved(chat_id))
     return InlineKeyboardMarkup([
         [btn("Refresh Results", "refresh", "primary")],
-        [btn("🔄 Refresh Supertrend", "checker:supertrend", "success")],
         [btn(f"All Saved Lists ({n})", "saved", "primary")],
         [btn("💰 PNL Info", "pnl:list", "success")],
         [btn("New List", "future", "success"), btn("Back to Home", "home", "danger")],
@@ -1776,12 +1790,15 @@ async def edit_summary(q, chat_id: int, session) -> None:
         await q.answer("No saved list yet.", show_alert=True)
         return
     try:
+        pulse_changed = await refresh_pulse_directions(session, sigs)
         await signals.check_signals(session, sigs)
         signals.update_active(chat_id, sigs)
     except Exception as e:
         await q.answer(f"Check failed: {e}"[:190], show_alert=True)
         return
     extra = await pnl_update(user_id, meta["id"], meta, sigs, session)
+    if pulse_changed:
+        extra.insert(0, f"Pulse Supertrend updated {pulse_changed} pending signal direction(s).")
     await maybe_send_future_session_report(q.get_bot(), chat_id, meta, sigs, session)
     text = signals.format_summary(meta, sigs, extra)[:4090]
     visible_text = html.unescape(re.sub(r"</?pre>", "", text))
@@ -1851,6 +1868,33 @@ async def checker_pair_availability(session, sigs, broker):
     except Exception as exc:
         log.warning("Signal checker market availability lookup failed: %s", exc)
         return ["PAIR AVAILABILITY: ⚠️ couldn't refresh market status"]
+
+
+async def refresh_pulse_directions(session, sigs):
+    """Sync only unresolved Pulse signals to current Supertrend; return changed count."""
+    import backtest
+    groups = {}
+    for signal in sigs:
+        if signal.strategy == "pulse" and signal.result in ("PENDING", "NO DATA", "MTG_WAIT"):
+            groups.setdefault((signal.broker or "quotex", signal.pair), []).append(signal)
+    changed = 0
+    for (broker, pair), group in groups.items():
+        try:
+            payload = await feed.api_get(session, "/candles", broker=broker, pair=pair, count=100)
+            frame = feed.parse_candles(payload, broker)
+            if frame is None or frame.empty:
+                continue
+            direction = int(backtest.sig_supertrend(frame).iloc[-1])
+            if not direction:
+                continue
+            side = "CALL" if direction > 0 else "PUT"
+            for signal in group:
+                if signal.side != side:
+                    signal.side = side
+                    changed += 1
+        except Exception:
+            log.exception("Pulse Supertrend refresh failed for %s", pair)
+    return changed
 
 
 async def future_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2556,7 +2600,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins(:\d+)?|:supertrend)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|manualstrat|ms:(time|trend|meanrev|rsi|ema|streak|pulse)|msdone|strat:(auto|time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|manualstrat|ms:(time|trend|meanrev|rsi|ema|streak|pulse)|msdone|strat:(auto|time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
