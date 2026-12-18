@@ -880,6 +880,16 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
             if fits(candidate):
                 chosen.append(candidate)
 
+    # Final guard for every strategy path: preserve only entries at least three
+    # minutes apart across the whole list, then present accepted entries in time order.
+    spaced = []
+    for candidate in chosen:
+        entry_time = datetime.fromisoformat(candidate.entry)
+        if all(abs((entry_time - datetime.fromisoformat(existing.entry)).total_seconds()) >= 180
+               for existing in spaced):
+            spaced.append(candidate)
+    chosen = sorted(spaced, key=lambda signal: signal.entry)
+
     display_start = start if window else slots[0]
     display_end = end if window else slots[-1] + timedelta(minutes=1)
     w_start = feed_to_display(display_start)
@@ -1182,7 +1192,7 @@ def list_label(l: dict) -> str:
 # ---------- checking (direct + 1 martingale step) ----------
 ACTIVE_RESULTS = ("PENDING", "NO DATA", "MTG_WAIT")
 ICONS = {"WIN": "✅", "WIN1": "✅¹", "LOSS": "❌", "LOSS_TIE": "❌", "TIE": "➖",
-         "PENDING": "⏳", "MTG_WAIT": "⏳¹", "NO DATA": "❓"}
+         "PENDING": "⏳", "MTG_WAIT": "⏳¹", "NO DATA": "❓", "AVOID": "⚠️"}
 
 
 def _dir_at(df, key):
@@ -1195,6 +1205,8 @@ def evaluate(s: Signal, df, now: datetime) -> str:
     """WIN = won on the entry candle. WIN1 = lost it, won the NEXT candle (MTG 1).
     LOSS = lost both. LOSS_TIE = lost the first, the MTG candle was a doji (refunded).
     MTG_WAIT = lost the first, MTG candle not closed yet. TIE = first candle was a doji."""
+    if s.pair.lower().endswith("_otc") and s.payout < 80:
+        return "AVOID"
     shift = timedelta(0) if CANDLE_TIME_IS_OPEN else timedelta(minutes=1)
     entry = datetime.fromisoformat(s.entry)
     d0 = _dir_at(df, pd.Timestamp(entry + shift))
@@ -1217,7 +1229,29 @@ def evaluate(s: Signal, df, now: datetime) -> str:
 
 async def check_signals(session, sigs: list[Signal], broker: str | None = None) -> list[Signal]:
     now = now_feed()
-    eligible = [s for s in sigs if datetime.fromisoformat(s.entry) <= now]
+    # AVOID was previously applied to all pairs; allow real-market entries to be checked again.
+    for signal in sigs:
+        if signal.result == "AVOID" and not signal.pair.lower().endswith("_otc"):
+            signal.result = "PENDING"
+    payout_groups: dict[str, list[Signal]] = {}
+    for signal in sigs:
+        source = broker or signal.broker
+        signal.broker = source
+        payout_groups.setdefault(source, []).append(signal)
+    async def update_payouts(source, group):
+        markets = await feed.get_all_markets(session, source)
+        for signal in group:
+            if signal.result not in ACTIVE_RESULTS:
+                continue
+            market = markets.get(signal.pair)
+            if market and market.get("payout_percent") is not None:
+                signal.payout = float(market["payout_percent"])
+    await asyncio.gather(*(update_payouts(source, group) for source, group in payout_groups.items()),
+                         return_exceptions=True)
+    for signal in sigs:
+        if signal.pair.lower().endswith("_otc") and signal.payout < 80:
+            signal.result = "AVOID"
+    eligible = [s for s in sigs if s.result != "AVOID" and datetime.fromisoformat(s.entry) <= now]
     by_pair: dict[tuple[str, str], list[Signal]] = {}
     for s in eligible:
         source = broker or s.broker
@@ -1232,20 +1266,7 @@ async def check_signals(session, sigs: list[Signal], broker: str | None = None) 
             if s.result in ACTIVE_RESULTS and datetime.fromisoformat(s.entry) + timedelta(seconds=60 + SETTLE_SECONDS) <= now:
                 s.result = evaluate(s, df, now)
 
-    async def update_payouts(source, group):
-        markets = await feed.get_all_markets(session, source)
-        for signal in group:
-            if signal.result not in ACTIVE_RESULTS:      # settled: keep the payout frozen
-                continue
-            market = markets.get(signal.pair)
-            if market and market.get("payout_percent") is not None:
-                signal.payout = float(market["payout_percent"])
-
     res = await asyncio.gather(*[one(source, pair, group) for (source, pair), group in by_pair.items()], return_exceptions=True)
-    payout_groups: dict[str, list[Signal]] = {}
-    for (source, _), group in by_pair.items():
-        payout_groups.setdefault(source, []).extend(group)
-    await asyncio.gather(*(update_payouts(source, group) for source, group in payout_groups.items()), return_exceptions=True)
     failures = [r for r in res if isinstance(r, Exception)]
     for ((source, p), g), r in zip(by_pair.items(), res):
         if isinstance(r, Exception):
@@ -1256,6 +1277,8 @@ async def check_signals(session, sigs: list[Signal], broker: str | None = None) 
 
 
 def net_units(s: Signal) -> float | None:
+    if (s.pair.lower().endswith("_otc") and s.payout < 80) or s.result == "AVOID":
+        return None
     p = s.payout / 100
     return {"WIN": p, "WIN1": -1 + MTG_MULT * p, "LOSS": -(1 + MTG_MULT),
             "LOSS_TIE": -1.0, "TIE": 0.0}.get(s.result)
@@ -1270,9 +1293,13 @@ def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | l
     ws, we = feed_to_display(ws), feed_to_display(we)
 
     cnt = lambda *codes: sum(s.result in codes for s in sigs)
-    wins, losses = cnt("WIN", "WIN1"), cnt("LOSS", "LOSS_TIE")
+    wins = sum(s.result in ("WIN", "WIN1") and not (s.pair.lower().endswith("_otc") and s.payout < 80) for s in sigs)
+    losses = sum(s.result in ("LOSS", "LOSS_TIE") and not (s.pair.lower().endswith("_otc") and s.payout < 80) for s in sigs)
     pending, ties, nodata = cnt("PENDING", "MTG_WAIT"), cnt("TIE"), cnt("NO DATA")
+    avoids = sum(s.result == "AVOID" or (s.pair.lower().endswith("_otc") and s.payout < 80) for s in sigs)
     totals = f"Total: {len(sigs)}  |  Wins: {wins}  |  Losses: {losses}"
+    if avoids:
+        totals += f" | Avoid: {avoids}"
     if pending:
         totals += f" | Pending: {pending}"
     if ties:
@@ -1297,8 +1324,9 @@ def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | l
             model = {"time": "TOD", "trend": "TRND", "meanrev": "MR", "rsi": "RSI", "ema": "EMA", "streak": "STRK", "pulse": "PULSE"}.get(sg.strategy, sg.strategy[:5].upper())
             filter_text = f"{sg.filter_rate * 100:.0f}" if sg.filter_rate else "-"
             agreement = f"{sg.ta_votes}/3" if sg.ta_votes else "-"
-            result = ICONS[sg.result]
-            payout_label = f"⚠️{sg.payout:.0f}%" if sg.payout < 80 else f"{sg.payout:.0f}%"
+            low_otc_payout = sg.pair.lower().endswith("_otc") and sg.payout < 80
+            result = ICONS["AVOID"] if low_otc_payout or sg.result == "AVOID" else ICONS[sg.result]
+            payout_label = f"⚠️{sg.payout:.0f}%" if low_otc_payout else f"{sg.payout:.0f}%"
             table.append(f"{pair_label:<13} {payout_label:>5} {model:<4} {filter_text:>2} {agreement:>4} {t:>5} {sg.side:<4} {result:<3}")
         lines.extend([f"⚡ {title} ⚡", LINE, "<pre>" + html.escape("\n".join(table)) + "</pre>", LINE])
         lines.append(LINE)
@@ -1306,15 +1334,17 @@ def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | l
     section("OTC MARKETS", [s for s in sigs if s.pair.endswith("_otc")])
     section("REAL MARKETS", [s for s in sigs if not s.pair.endswith("_otc")])
 
-    settled = [s for s in sigs if s.result in ("WIN", "WIN1", "LOSS", "LOSS_TIE")]
+    settled = [s for s in sigs if s.result in ("WIN", "WIN1", "LOSS", "LOSS_TIE") and not (s.pair.lower().endswith("_otc") and s.payout < 80)]
     if settled and SHOW_STATS:
-        direct, mtg_w = cnt("WIN"), cnt("WIN1")
-        lines.append(f"Direct wins {direct} · MTG1 wins {mtg_w} · lost both {cnt('LOSS', 'LOSS_TIE')}")
+        direct = sum(s.result == "WIN" and not (s.pair.lower().endswith("_otc") and s.payout < 80) for s in sigs)
+        mtg_w = sum(s.result == "WIN1" and not (s.pair.lower().endswith("_otc") and s.payout < 80) for s in sigs)
+        settled_losses = sum(s.result in ("LOSS", "LOSS_TIE") and not (s.pair.lower().endswith("_otc") and s.payout < 80) for s in sigs)
+        lines.append(f"Direct wins {direct} · MTG1 wins {mtg_w} · lost both {settled_losses}")
         lines.append(f"Win rate: {wins / len(settled) * 100:.0f}% with MTG1 · "
                      f"{direct / len(settled) * 100:.0f}% direct only")
         net = sum(net_units(s) for s in sigs if net_units(s) is not None)
         lines.append(f"Net (1 unit, MTG1 at {MTG_MULT:g}x): {net:+.2f} units")
-        if mtg_w + cnt("LOSS", "LOSS_TIE"):
+        if mtg_w + settled_losses:
             avg_p = sum(s.payout for s in settled) / len(settled) / 100
             lines.append(f"One double loss costs {1 + MTG_MULT:g} units, about {(1 + MTG_MULT) / avg_p:.1f} direct wins to recover.")
         if len(settled) < 30:
@@ -1336,24 +1366,27 @@ def format_session_report(meta: dict | None, sigs: list[Signal]) -> str:
         return ""
     start = datetime.fromisoformat(entries[0].entry)
     end = datetime.fromisoformat(entries[-1].entry) + timedelta(minutes=1)
-    wins = sum(s.result in ("WIN", "WIN1") for s in entries)
-    losses = sum(s.result in ("LOSS", "LOSS_TIE") for s in entries)
-    direct = sum(s.result == "WIN" for s in entries)
-    mtg = sum(s.result == "WIN1" for s in entries)
-    ties = sum(s.result == "TIE" for s in entries)
+    eligible = lambda s: not (s.pair.lower().endswith("_otc") and s.payout < 80)
+    wins = sum(s.result in ("WIN", "WIN1") and eligible(s) for s in entries)
+    losses = sum(s.result in ("LOSS", "LOSS_TIE") and eligible(s) for s in entries)
+    direct = sum(s.result == "WIN" and eligible(s) for s in entries)
+    mtg = sum(s.result == "WIN1" and eligible(s) for s in entries)
+    ties = sum(s.result == "TIE" and eligible(s) for s in entries)
+    avoids = sum(s.result == "AVOID" or (s.pair.lower().endswith("_otc") and s.payout < 80) for s in entries)
     settled = wins + losses
     brokers = {s.broker for s in entries}
     broker_label = "POCKET OPTION" if brokers == {"pocket_option"} else "QUOTEX" if brokers == {"quotex"} else "MIXED BROKERS"
     lines = [f"▬▬ {BOT_NAME.upper()} SESSION REPORT ▬▬", f"BROKER: {broker_label}", LINE,
              f"📅 - {feed_to_display(start):%Y-%m-%d}",
              f"⏱ {feed_to_display(start):%H:%M} - {feed_to_display(end):%H:%M} {tz_label()}", LINE,
-             f"Total: {len(entries)} | Wins: {wins} | Losses: {losses}" + (f" | Ties: {ties}" if ties else ""),
+             f"Total: {len(entries)} | Wins: {wins} | Losses: {losses}" + (f" | Avoid: {avoids}" if avoids else "") + (f" | Ties: {ties}" if ties else ""),
              f"🎯 Win rate: {wins / settled * 100:.1f}% incl. MTG 1 · {direct / settled * 100:.1f}% direct" if settled else "🎯 Win rate: n/a",
              f"✅ Direct wins {direct} · ✅¹ MTG 1 wins {mtg}", LINE]
     for signal in entries:
         time_label = feed_to_display(datetime.fromisoformat(signal.entry)).strftime("%H:%M")
         pair = (signal.name or signal.pair).upper()
-        lines.append(f"□ M1 {pair} - {time_label} - {signal.side}  {ICONS.get(signal.result, '❓')}")
+        result_icon = ICONS["AVOID"] if signal.result == "AVOID" or (signal.pair.lower().endswith("_otc") and signal.payout < 80) else ICONS.get(signal.result, "❓")
+        lines.append(f"□ M1 {pair} - {time_label} - {signal.side}  {result_icon}")
     lines += [LINE, f"🕊 {BOT_NAME}"]
     return "\n".join(lines)
 

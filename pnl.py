@@ -144,7 +144,9 @@ async def refresh_all(uid: int, session) -> None:
             continue
         for sg in lst["signals"]:
             age = (now - datetime.fromisoformat(sg["entry"])).total_seconds()
-            if sg["result"] in ("PENDING", "MTG_WAIT", "NO DATA") and 70 <= age <= 16 * 3600:
+            otc_low_payout = sg.get("pair", "").lower().endswith("_otc") and float(sg.get("payout") or 0) < 80
+            real_avoid = sg["result"] == "AVOID" and not sg.get("pair", "").lower().endswith("_otc")
+            if (sg["result"] in ("PENDING", "MTG_WAIT", "NO DATA") or real_avoid) and not otc_low_payout and 70 <= age <= 16 * 3600:
                 todo.append(sg)
     if not todo:
         return
@@ -181,6 +183,10 @@ def replay(a: dict) -> dict:
                "ties": 0, "direct": 0, "mtg": 0}
         for s in sorted(lst["signals"], key=lambda x: x["entry"]):
             r = s["result"]
+            otc_low_payout = s.get("pair", "").lower().endswith("_otc") and s.get("payout", 0) < 80
+            if otc_low_payout or r == "AVOID":
+                row["skipped"] += 1
+                continue
             if blocked:
                 row["pending"] += 1
                 continue

@@ -868,6 +868,9 @@ def top_falcons_text() -> str:
     def add_signal(uid, item, require_sent: bool = False) -> None:
         if require_sent and item.get("status") not in ("pending", "sent"):
             return
+        otc_low_payout = item.get("pair", "").lower().endswith("_otc") and float(item.get("payout") or 0) < 80
+        if item.get("result") == "AVOID" or otc_low_payout:
+            return
         try:
             entry = datetime.fromisoformat(item["entry"])
             if signals.feed_to_display(entry).date() != today:
