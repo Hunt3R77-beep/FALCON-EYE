@@ -2050,15 +2050,22 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await run_checker(q.message, chat_id, session)
     elif data == "checker:removenonwins":
         meta, saved = signals.load_active(chat_id)
-        if user.id not in accounts.ADMIN_IDS or not meta or not meta.get("admin_manual_list"):
+        if user.id not in accounts.ADMIN_IDS:
             await q.answer("This action is available for admin manual lists only.", show_alert=True)
+            return
+        if not meta or not saved:
+            await q.answer("No active manual signal list found.", show_alert=True)
             return
         kept = [s for s in saved if s.result in ("WIN", "WIN1")]
         signals.update_active(chat_id, kept)
         removed = len(saved) - len(kept)
-        extra = [f"Removed {removed} non-winning signal(s) at your request."]
-        text = signals.format_summary(meta, kept, extra)
-        await show(q, text, admin_manual_result_markup(chat_id, False), parse_mode="HTML")
+        await q.answer(f"Removed {removed} non-winning signal(s).")
+        text = signals.format_summary(meta, kept, ["Non-winning signals removed."])
+        markup = admin_manual_result_markup(chat_id, False)
+        try:
+            await q.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+        except Exception:
+            await q.message.reply_text(text, reply_markup=markup, parse_mode="HTML")
     elif data == "checker:paste":
         independent_paste.add(chat_id)
         checker_choice.pop(chat_id, None)
