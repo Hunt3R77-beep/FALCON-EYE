@@ -662,11 +662,13 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                           market: str = "both", pairs: list[str] | None = None, progress=None,
                           min_conf: float | None = None, minutes: int | None = None, window=None,
                           min_payout: float | None = None, broker: str = "quotex",
-                          strategy_mode: str = "auto"):
+                          strategy_mode: str = "auto", list_limit: int | None = None):
     """pairs=None -> Auto (all eligible pairs, up to AUTO_MAX_PAIRS); otherwise only those pairs.
     Window: explicit (start, end) in FEED tz, else the next `minutes` (or `hours`) minutes."""
     hours = hours or FUTURE_HOURS
     max_pairs = max_pairs or AUTO_MAX_PAIRS
+    list_limit = max(1, min(int(list_limit or MAX_LIST), 40))
+    minimum_gap = max(3, MIN_GAP_MIN)
     strategy_names = ("time", "trend", "meanrev", "rsi", "ema", "streak", "pulse")
     if strategy_mode == "auto":
         strategies = strategy_names
@@ -851,24 +853,29 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
 
     def fits(c) -> bool:
         tc = datetime.fromisoformat(c.entry)
-        if len(strategies) > 1 and strategy_mode != "auto":
-            return all(x.strategy != c.strategy or abs((tc - datetime.fromisoformat(x.entry)).total_seconds()) >= MIN_GAP_MIN * 60
-                       for x in chosen)
-        return all(abs((tc - datetime.fromisoformat(x.entry)).total_seconds()) >= MIN_GAP_MIN * 60 for x in chosen)
+        return all(abs((tc - datetime.fromisoformat(x.entry)).total_seconds()) >= minimum_gap * 60 for x in chosen)
 
     if strategies == ("pulse",):
-        # Balanced list: four strongest chronological candidates per top pair.
-        for pair in pulse_pairs:
-            pair_chosen = 0
-            for candidate in cands:
-                if candidate.pair != pair or pair_chosen >= 4:
-                    continue
-                if fits(candidate):
-                    chosen.append(candidate)
-                    pair_chosen += 1
+        # Balance the requested quantity across the three highest-payout pairs.
+        by_pair = {pair: [candidate for candidate in cands if candidate.pair == pair]
+                   for pair in pulse_pairs}
+        cursors = {pair: 0 for pair in pulse_pairs}
+        while len(chosen) < list_limit:
+            added = False
+            for pair in pulse_pairs:
+                candidates = by_pair[pair]
+                while cursors[pair] < len(candidates):
+                    candidate = candidates[cursors[pair]]
+                    cursors[pair] += 1
+                    if fits(candidate):
+                        chosen.append(candidate)
+                        added = True
+                        break
+            if not added:
+                break
     else:
         for candidate in cands:
-            if len(chosen) >= MAX_LIST:
+            if len(chosen) >= list_limit:
                 break
             if fits(candidate):
                 chosen.append(candidate)

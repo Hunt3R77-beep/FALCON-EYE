@@ -447,6 +447,7 @@ def step4_text(st: dict) -> str:
         f"{LINE}\n"
         f"🌐 MARKET:  {mlabel(st['market'])}\n"
         f"🎯 PAIRS:  {pairs_label(st)}\n"
+        f"📋 SIGNAL QUANTITY: {st.get('quantity', 20)}\n"
         f"📊 AUTO FILTER SCAN:  {', '.join(f'{x:.0%}' for x in signals.PATTERN_FILTER_RATES)}\n"
         f"🕒 {signals.tz_label()} NOW:  {signals.now_display_str()}\n"
         f"{LINE}\n"
@@ -461,6 +462,25 @@ def step4_markup(st: dict) -> InlineKeyboardMarkup:
         [btn("Manual Time (Start - End)", "fmt", "primary")],
         [btn("Back", "fsp", "danger")],
     ])
+
+
+def quantity_text(st: dict) -> str:
+    return ("▬▬ TOTAL SIGNAL QUANTITY ▬▬\n" + LINE + "\n"
+            f"🌐 PAIRS: {pairs_label(st)}\n"
+            f"🧠 STRATEGY: {strategy_label(st.get('strategy', 'auto'))}\n"
+            "Choose how many signals to include. Signals will be spaced at least 3 minutes apart.")
+
+
+def quantity_markup() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [btn("10 Signals", "qty:10", "primary"), btn("20 Signals", "qty:20", "success")],
+        [btn("30 Signals", "qty:30", "primary"), btn("40 Signals", "qty:40", "success")],
+        [btn("Back", "fsp", "danger")],
+    ])
+
+
+async def show_quantity(q, st: dict) -> None:
+    await show(q, quantity_text(st), quantity_markup())
 
 
 def manual_time_text(st: dict) -> str:
@@ -1577,7 +1597,8 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
                      market: str = "both", status_msg=None, pairs: list[str] | None = None,
                      min_conf: float | None = None, minutes: int | None = None, window=None,
                      min_payout: float | None = None, broker: str = "quotex",
-                     strategy_mode: str = "auto", application=None, owner_id: int | None = None) -> None:
+                     strategy_mode: str = "auto", application=None, owner_id: int | None = None,
+                     max_list: int | None = None) -> None:
     if broker == "pocket_option":
         start_pocket_option_history_warmup(session)
         try:
@@ -1657,7 +1678,8 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
         text, sigs, meta = await signals.generate_future(session, hours, market=market, pairs=pairs,
                                                          progress=progress, min_conf=min_conf,
                                                          minutes=minutes, window=window, min_payout=min_payout,
-                                                         broker=broker, strategy_mode=strategy_mode)
+                                                         broker=broker, strategy_mode=strategy_mode,
+                                                         list_limit=max_list)
         if sigs:
             owner_id = owner_id or chat_id
             owner_name = accounts.get(owner_id).get("name") or str(owner_id)
@@ -1925,7 +1947,8 @@ async def generate_from_state(q, session, st: dict, application, owner_id: int,
                      status_msg=q.message, pairs=pairs, min_conf=None, minutes=minutes,
                       min_payout=st.get("minp"), broker=st.get("broker", "quotex"),
                       strategy_mode=st.get("strategy", "auto"),
-                       application=application, owner_id=owner_id)
+                       application=application, owner_id=owner_id,
+                       max_list=st.get("quantity", 20))
 
 
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2341,10 +2364,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show(q, GEN_HEADER + "Session expired.\n👉 Step 1: Select Broker:", STEP1_MARKUP)
     elif data == "fa":                                # Auto -> time window, scan all filter rates
         st["mode"] = "auto"
-        if ASK_TIME_WINDOW:
-            await show(q, step4_text(st), step4_markup(st))
-        else:
-            await generate_from_state(q, session, st, context.application, user.id, hours=signals.FUTURE_HOURS)
+        await show_quantity(q, st)
     elif data == "fman":                              # Manual -> picker
         st["mode"] = "manual"
         await show(q, manual_text(st), manual_markup(st))
@@ -2362,6 +2382,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         st["sel"] = set()
         await show(q, manual_text(st), manual_markup(st))
     elif data == "mdone":
+        await show_quantity(q, st)
+    elif data.startswith("qty:"):
+        st["quantity"] = int(data.split(":", 1)[1])
         if ASK_TIME_WINDOW:
             await show(q, step4_text(st), step4_markup(st))
         else:
@@ -2466,7 +2489,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await run_future(update.message, chat_id, session, None, st["market"], pairs=pairs,
                          min_conf=None, window=win, min_payout=st.get("minp"),
                          broker=st.get("broker", "quotex"), strategy_mode=st.get("strategy", "auto"),
-                         application=context.application, owner_id=update.effective_user.id)
+                         application=context.application, owner_id=update.effective_user.id,
+                         max_list=st.get("quantity", 20))
         return
     if chat_id in awaiting_paste and chat_id not in checker_choice:
         await update.message.reply_text("Choose the broker first using /checker.")
@@ -2600,7 +2624,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|manualstrat|ms:(time|trend|meanrev|rsi|ema|streak|pulse)|msdone|strat:(auto|time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|manualstrat|ms:(time|trend|meanrev|rsi|ema|streak|pulse)|msdone|strat:(auto|time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|qty:(10|20|30|40)|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
