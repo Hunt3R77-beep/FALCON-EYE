@@ -318,7 +318,12 @@ STEP_MARKET_MARKUP = InlineKeyboardMarkup([
     [btn("Back", "payoutback", "danger")],
 ])
 STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
-    [btn("⚡ Pulse · Supertrend 10/3", "strat:pulse", "success")],
+    [btn("🤖 Auto (AI) · All Strategies", "strat:auto", "success")],
+    [btn("🕒 Time of Day", "strat:time", "primary"), btn("📈 Trend", "strat:trend", "primary")],
+    [btn("↩️ Mean Reversion", "strat:meanrev", "primary")],
+    [btn("📊 RSI", "strat:rsi", "primary"), btn("📈 EMA Cross", "strat:ema", "primary")],
+    [btn("🕯 Candle Streak", "strat:streak", "primary")],
+    [btn("⚡ Pulse", "strat:pulse", "success")],
     [btn("Back to Market", "strategyback", "danger")],
 ])
 
@@ -349,14 +354,14 @@ def step2_text(st: dict) -> str:
 def strategy_label(mode: str) -> str:
     return {"auto": "AUTO (AI) · ALL STRATEGIES", "time": "TIME OF DAY",
             "trend": "TREND", "meanrev": "MEAN REVERSION", "rsi": "RSI",
-            "ema": "EMA CROSS", "streak": "CANDLE STREAK", "pulse": "PULSE · SUPERTREND 10/3"}.get(mode, "AUTO (AI)")
+            "ema": "EMA CROSS", "streak": "CANDLE STREAK", "pulse": "PULSE"}.get(mode, "AUTO (AI)")
 
 
 def strategy_text(st: dict) -> str:
     return ("▬▬ STRATEGY SELECTION ▬▬\n" + LINE + "\n"
             f"🌐 MARKET: {mlabel(st['market'])}\n"
             f"🎯 PAYOUT FILTER: >= {st.get('minp', MIN_PAYOUT):.0f}%\n"
-            "🧠 Strategy: Pulse (Supertrend 10/3)")
+            "🧠 Choose a strategy below. Pulse uses Supertrend (10, 3).")
 
 
 def manual_text(st: dict) -> str:
@@ -2124,7 +2129,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                    STEP_MARKET_MARKUP)
     elif data.startswith("strat:"):
         strategy = data.split(":", 1)[1]
-        if not st or strategy != "pulse":
+        if not st or strategy not in ("auto", "time", "trend", "meanrev", "rsi", "ema", "streak", "pulse"):
             await q.answer("Unknown strategy", show_alert=True)
             return
         st["strategy"] = strategy
