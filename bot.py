@@ -33,7 +33,6 @@ import storage  # noqa: E402
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 MIN_PAYOUT = float(os.getenv("MIN_PAYOUT", "75"))
-ASK_TIME_WINDOW = os.getenv("ASK_TIME_WINDOW", "true").lower() == "true"
 BOT_NAME = os.getenv("BOT_NAME", "Signal Bot")
 PROGRESS_EDIT_SECONDS = float(os.getenv("PROGRESS_EDIT_SECONDS", "1.2"))  # Telegram throttles edits
 try:
@@ -441,29 +440,6 @@ def pairs_label(st: dict) -> str:
     return f"{st['mode'].upper()} ({n} PAIRS)"
 
 
-def step4_text(st: dict) -> str:
-    return (
-        "▬▬ SELECT TIME WINDOW ▬▬\n"
-        f"{LINE}\n"
-        f"🌐 MARKET:  {mlabel(st['market'])}\n"
-        f"🎯 PAIRS:  {pairs_label(st)}\n"
-        f"📋 SIGNAL QUANTITY: {st.get('quantity', 20)}\n"
-        f"📊 AUTO FILTER SCAN:  {', '.join(f'{x:.0%}' for x in signals.PATTERN_FILTER_RATES)}\n"
-        f"🕒 {signals.tz_label()} NOW:  {signals.now_display_str()}\n"
-        f"{LINE}\n"
-        "👉 Step 4: Select a future window or enter a custom start and end time:"
-    )
-
-
-def step4_markup(st: dict) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [btn("15 Minutes", "fh:15", "success"), btn("20 Minutes", "fh:20", "success")],
-        [btn("30 Minutes", "fh:30", "primary")],
-        [btn("Manual Time (Start - End)", "fmt", "primary")],
-        [btn("Back", "fsp", "danger")],
-    ])
-
-
 def quantity_text(st: dict) -> str:
     return ("▬▬ TOTAL SIGNAL QUANTITY ▬▬\n" + LINE + "\n"
             f"🌐 PAIRS: {pairs_label(st)}\n"
@@ -481,17 +457,6 @@ def quantity_markup() -> InlineKeyboardMarkup:
 
 async def show_quantity(q, st: dict) -> None:
     await show(q, quantity_text(st), quantity_markup())
-
-
-def manual_time_text(st: dict) -> str:
-    return (
-        "▬▬ MANUAL TIME WINDOW ▬▬\n"
-        f"{LINE}\n"
-        f"🕒 {signals.tz_label()} NOW:  {signals.now_display_str()}\n"
-        f"{LINE}\n"
-        "👉 Send the window as START-END, for example:\n"
-        f"22:30-23:10\n(max {signals.MAX_WINDOW_MIN} minutes; end time is exclusive; times in {signals.tz_label()})"
-    )
 
 
 HELP_TEXT = (
@@ -2006,8 +1971,6 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         admin_wait.pop(chat_id, None)
     if not data.startswith("pnl:"):
         pnl_wait.pop(chat_id, None)
-    if st and data != "fmt":
-        st["await_window"] = False
     if data == "home":
         await show(q, dash(user), menu_for(user.id), parse_mode="HTML")
     elif data == "topfalcons":
@@ -2388,10 +2351,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show_quantity(q, st)
     elif data.startswith("qty:"):
         st["quantity"] = int(data.split(":", 1)[1])
-        if ASK_TIME_WINDOW:
-            await show(q, step4_text(st), step4_markup(st))
-        else:
-            await generate_from_state(q, session, st, context.application, user.id, hours=signals.FUTURE_HOURS)
+        await generate_from_state(q, session, st, context.application, user.id, hours=signals.FUTURE_HOURS)
     elif data in ("fsp", "fs3"):
         if st["mode"] == "manual":
             await show(q, manual_text(st), manual_markup(st))
@@ -2399,16 +2359,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await show(q, step2_text(st), STEP2_MARKUP)
     elif data.startswith("fc:"):                      # confidence chosen
         st.pop("conf", None)                            # legacy button: filters are automatic now
-        if ASK_TIME_WINDOW:
-            await show(q, step4_text(st), step4_markup(st))
-        else:
-            await generate_from_state(q, session, st, context.application, user.id, hours=signals.FUTURE_HOURS)
-    elif data == "fmt":                               # manual start-end
-        st["await_window"] = True
-        await show(q, manual_time_text(st),
-                   InlineKeyboardMarkup([[btn("Back", "fsp", "danger")]]))
-    elif data.startswith("fh:"):                      # next N minutes -> generate
-        await generate_from_state(q, session, st, context.application, user.id, minutes=int(data.split(":")[1]))
+        await show_quantity(q, st)
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2480,21 +2431,6 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                                         reply_markup=InlineKeyboardMarkup(rows))
         return
     st = flow.get(chat_id)
-    if st and st.get("await_window"):
-        win, note = signals.parse_window(text_in)
-        if win is None:
-            await update.message.reply_text(f"❌ {note}")
-            return
-        st["await_window"] = False
-        if note:
-            await update.message.reply_text(f"ℹ️ {note}")
-        pairs = None if st["mode"] == "auto" else sorted(st["sel"])
-        await run_future(update.message, chat_id, session, None, st["market"], pairs=pairs,
-                         min_conf=None, window=win, min_payout=st.get("minp"),
-                         broker=st.get("broker", "quotex"), strategy_mode=st.get("strategy", "auto"),
-                         application=context.application, owner_id=update.effective_user.id,
-                         max_list=st.get("quantity", 20))
-        return
     if chat_id in awaiting_paste and chat_id not in checker_choice:
         await update.message.reply_text("Choose the broker first using /checker.")
         return
@@ -2627,7 +2563,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|manualstrat|ms:(time|trend|meanrev|rsi|ema|streak|pulse)|msdone|strat:(auto|time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|qty:(10|20|30|40)|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|manualstrat|ms:(time|trend|meanrev|rsi|ema|streak|pulse)|msdone|strat:(auto|time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|qty:(10|20|30|40)|fsp|fs3|fc:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3

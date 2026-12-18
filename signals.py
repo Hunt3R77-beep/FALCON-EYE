@@ -873,6 +873,25 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                         break
             if not added:
                 break
+    elif len(strategies) > 1 and strategy_mode != "auto":
+        # Give every manually selected strategy a chance to contribute before
+        # filling the remaining quantity with its next strongest candidates.
+        by_strategy = {strategy: [candidate for candidate in cands if candidate.strategy == strategy]
+                       for strategy in strategies}
+        cursors = {strategy: 0 for strategy in strategies}
+        while len(chosen) < list_limit:
+            added = False
+            for strategy in strategies:
+                candidates = by_strategy[strategy]
+                while cursors[strategy] < len(candidates):
+                    candidate = candidates[cursors[strategy]]
+                    cursors[strategy] += 1
+                    if fits(candidate):
+                        chosen.append(candidate)
+                        added = True
+                        break
+            if not added:
+                break
     else:
         for candidate in cands:
             if len(chosen) >= list_limit:
