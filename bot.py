@@ -282,6 +282,7 @@ def summary_markup(chat_id: int) -> InlineKeyboardMarkup:
     n = len(signals.list_saved(chat_id))
     return InlineKeyboardMarkup([
         [btn("Refresh Results", "refresh", "primary")],
+        [btn("🔄 Refresh Supertrend", "checker:supertrend", "success")],
         [btn(f"All Saved Lists ({n})", "saved", "primary")],
         [btn("💰 PNL Info", "pnl:list", "success")],
         [btn("New List", "future", "success"), btn("Back to Home", "home", "danger")],
@@ -1058,6 +1059,26 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     sess, it = live.get(sid), live.item(sid, idx)
     if not sess or not it or it["status"] != "pending":
         return                                       # cancelled or already handled
+    if str(it.get("strategy", "")).lower() == "pulse":
+        try:
+            import backtest
+            pulse_session = context.application.bot_data["session"]
+            payload = await feed.api_get(pulse_session, "/candles", pair=it["pair"], count=100,
+                                         broker=it.get("broker", "quotex"))
+            frame = feed.parse_candles(payload, it.get("broker", "quotex"))
+            if frame is not None and not frame.empty:
+                direction = int(backtest.sig_supertrend(frame).iloc[-1])
+                if direction:
+                    refreshed_side = "CALL" if direction > 0 else "PUT"
+                    if refreshed_side != it["side"].upper():
+                        it["side"] = refreshed_side
+                        db = live._load()
+                        db[str(sid)]["items"][idx]["side"] = refreshed_side
+                        live._save(db)
+                        log.info("Pulse live direction refreshed for %s: %s", it["pair"], refreshed_side)
+        except Exception:
+            # Keep the already scheduled direction if the latest feed check fails.
+            log.exception("Pulse Supertrend refresh failed before live post for session %s signal %s", sid, idx)
     if live.classify_entry(it["entry"], signals.now_feed()) == "missed":
         live.set_status(sid, idx, "missed")          # too late to be useful (e.g. bot was down)
     else:
@@ -1794,7 +1815,27 @@ async def run_checker_for_broker(message, chat_id: int, session, broker: str) ->
     extra = await pnl_update(chat_id, meta["id"], meta, sigs, session)
     await maybe_send_future_session_report(message.get_bot(), chat_id, meta, sigs, session)
     label = "POCKET OPTION" if broker == "pocket_option" else "QUOTEX"
-    await send_summary(message, chat_id, signals.format_summary(meta, sigs, [f"BROKER: {label}", *extra]))
+    availability = await checker_pair_availability(session, sigs, broker)
+    await send_summary(message, chat_id, signals.format_summary(meta, sigs, [f"BROKER: {label}", *availability, *extra]))
+
+
+async def checker_pair_availability(session, sigs, broker):
+    try:
+        markets = await feed.get_all_markets(session, broker)
+        lines = ["PAIR AVAILABILITY:"]
+        for pair in dict.fromkeys(signal.pair for signal in sigs):
+            market = markets.get(pair)
+            if market is None:
+                status = "⚠️ unavailable"
+            elif market.get("open"):
+                status = "✅ available now"
+            else:
+                status = "⛔ unavailable right now"
+            lines.append(f"{pair}: {status}")
+        return lines
+    except Exception as exc:
+        log.warning("Signal checker market availability lookup failed: %s", exc)
+        return ["PAIR AVAILABILITY: ⚠️ couldn't refresh market status"]
 
 
 async def future_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2048,6 +2089,44 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show(q, GEN_HEADER + "👉 Step 1: Select Broker:", STEP1_MARKUP)
     elif data == "checker":                           # from a signal list: summary as a NEW message
         await run_checker(q.message, chat_id, session)
+    elif data == "checker:supertrend":
+        meta, sigs = signals.load_active(chat_id)
+        if not sigs:
+            await q.answer("No active signal list.", show_alert=True)
+            return
+        import backtest
+        updated = 0
+        errors = []
+        groups = {}
+        for signal in sigs:
+            if signal.result in ("WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE"):
+                continue
+            groups.setdefault((signal.broker or "quotex", signal.pair), []).append(signal)
+        for (broker, pair), group in groups.items():
+            try:
+                payload = await feed.api_get(session, "/candles", broker=broker, pair=pair, count=100)
+                frame = feed.parse_candles(payload, broker)
+                if frame is None or frame.empty:
+                    errors.append(pair)
+                    continue
+                trend = int(backtest.sig_supertrend(frame).iloc[-1])
+                if trend == 0:
+                    errors.append(pair)
+                    continue
+                side = "CALL" if trend > 0 else "PUT"
+                for signal in group:
+                    if signal.side != side:
+                        signal.side = side
+                        updated += 1
+            except Exception:
+                log.exception("Supertrend refresh failed for %s", pair)
+                errors.append(pair)
+        signals.update_active(chat_id, sigs)
+        note = f"Supertrend refreshed · {updated} pending direction(s) changed."
+        if errors:
+            note += " Data unavailable for: " + ", ".join(dict.fromkeys(errors))
+        await q.answer(note[:190], show_alert=True)
+        await show(q, signals.format_summary(meta, sigs, [note]), summary_markup(chat_id), parse_mode="HTML")
     elif data == "checker:removenonwins":
         meta, saved = signals.load_active(chat_id)
         if user.id not in accounts.ADMIN_IDS:
@@ -2060,8 +2139,12 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         signals.update_active(chat_id, kept)
         removed = len(saved) - len(kept)
         await q.answer(f"Removed {removed} non-winning signal(s).")
-        text = signals.format_summary(meta, kept, ["Non-winning signals removed."])
         markup = admin_manual_result_markup(chat_id, False)
+        if kept:
+            text = signals.format_summary(meta, kept, [f"Removed {removed} non-winning signal(s)."])
+        else:
+            text = ("🧹 NON-WINNING SIGNALS REMOVED\n" + LINE +
+                    f"\nRemoved {removed} signal(s).\nNo winning signals remain in this list.")
         try:
             await q.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
         except Exception:
@@ -2336,6 +2419,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     extra.extend(await pnl_update(update.effective_user.id, lid, imported_meta, sigs, session))
     label = "POCKET OPTION" if sigs[0].broker == "pocket_option" else "QUOTEX"
     summary_text = signals.format_summary(imported_meta, sigs, [f"BROKER: {label}", *extra])
+    availability = await checker_pair_availability(session, sigs, checker_broker)
+    summary_text = signals.format_summary(imported_meta, sigs, [f"BROKER: {label}", *availability, *extra])
     if admin_manual_list:
         await update.message.reply_text(summary_text, reply_markup=admin_manual_result_markup(chat_id, has_nonwinners), parse_mode="HTML")
     else:
@@ -2430,7 +2515,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|strat:(auto|time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins|:supertrend)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|strat:(auto|time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
