@@ -35,7 +35,7 @@ import storage
 DATA_DIR = storage.directory_path("BT_DATA_DIR", "bt_data")
 PO_DATA_DIR = storage.directory_path("PO_BT_DATA_DIR", "bt_data_pocket_option")
 DEFAULT_PAYOUT = float(os.getenv("DEFAULT_PAYOUT", "85"))
-MAX_HISTORY_DAYS = int(os.getenv("MAX_HISTORY_DAYS", "90"))
+MAX_HISTORY_DAYS = 30
 
 
 # ======================================================================================
@@ -89,7 +89,7 @@ def load_store(pair: str, data_dir: str | None = None) -> pd.DataFrame | None:
 
 
 def save_store(pair: str, df: pd.DataFrame, data_dir: str | None = None) -> int:
-    """Merge new candles into the stored file (dedupe by time). Returns total stored candles."""
+    """Merge candles and retain only the newest 30 days in either broker store."""
     target_dir = data_dir or DATA_DIR
     os.makedirs(target_dir, exist_ok=True)
     cols = [c for c in ("open", "high", "low", "close", "dir", "payout") if c in df.columns]
@@ -99,6 +99,9 @@ def save_store(pair: str, df: pd.DataFrame, data_dir: str | None = None) -> int:
     old = load_store(pair, target_dir)
     merged = pd.concat([old, new]) if old is not None else new
     merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+    if not merged.empty:
+        cutoff = merged.index.max() - pd.Timedelta(days=30)
+        merged = merged.loc[merged.index >= cutoff]
     merged.to_csv(_path(pair, target_dir), index_label="time")
     return len(merged)
 

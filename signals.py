@@ -47,7 +47,7 @@ LINE = "━━━━━━━━━━━━━━━━━━━━"
 SETTLE_SECONDS = int(os.getenv("SETTLE_SECONDS", "10"))
 CANDLE_TIME_IS_OPEN = os.getenv("CANDLE_TIME_IS_OPEN", "true").lower() == "true"
 MAX_FETCH = int(os.getenv("MAX_FETCH", "1000"))
-MAX_HISTORY_DAYS = int(os.getenv("MAX_HISTORY_DAYS", "90"))
+MAX_HISTORY_DAYS = 30
 CACHE_TTL = 3 * 3600
 DB_FILE = storage.file_path("SIGNALS_DB", "signals_db.json")
 LEARNING_DB_FILE = storage.file_path("LEARNING_DB", "learning_db.json")
