@@ -318,11 +318,6 @@ STEP_MARKET_MARKUP = InlineKeyboardMarkup([
     [btn("Back", "payoutback", "danger")],
 ])
 STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
-    [btn("🤖 Auto (AI) · All Strategies", "strat:auto", "success")],
-    [btn("🕒 Time of Day", "strat:time", "primary"), btn("📈 Trend", "strat:trend", "primary")],
-    [btn("↩️ Mean Reversion", "strat:meanrev", "primary")],
-    [btn("📊 RSI", "strat:rsi", "primary"), btn("📈 EMA Cross", "strat:ema", "primary")],
-    [btn("🕯 Candle Streak", "strat:streak", "primary")],
     [btn("⚡ Pulse · Supertrend 10/3", "strat:pulse", "success")],
     [btn("Back to Market", "strategyback", "danger")],
 ])
@@ -361,7 +356,7 @@ def strategy_text(st: dict) -> str:
     return ("▬▬ STRATEGY SELECTION ▬▬\n" + LINE + "\n"
             f"🌐 MARKET: {mlabel(st['market'])}\n"
             f"🎯 PAYOUT FILTER: >= {st.get('minp', MIN_PAYOUT):.0f}%\n"
-            f"🧠 Select Auto (AI) to combine all six strategies and rank signals by agreement, or choose one strategy:")
+            "🧠 Strategy: Pulse (Supertrend 10/3)")
 
 
 def manual_text(st: dict) -> str:
@@ -2129,7 +2124,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                    STEP_MARKET_MARKUP)
     elif data.startswith("strat:"):
         strategy = data.split(":", 1)[1]
-        if not st or strategy not in ("auto", "time", "trend", "meanrev", "rsi", "ema", "streak", "pulse"):
+        if not st or strategy != "pulse":
             await q.answer("Unknown strategy", show_alert=True)
             return
         st["strategy"] = strategy

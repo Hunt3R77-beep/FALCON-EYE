@@ -697,6 +697,9 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     if strategy_mode == "pulse":
         # Pulse runs on the three best currently eligible pairs by payout.
         ranked = sorted(ranked, key=lambda item: (-_payout(item), item["symbol"]))[:3]
+        pulse_pairs = [item["symbol"] for item in ranked]
+    else:
+        pulse_pairs = []
     if not ranked:
         return no_pairs_message(open_m, market, mp), [], None
     payouts = {m["symbol"]: _payout(m, DEFAULT_PAYOUT) for m in ranked}
@@ -828,11 +831,22 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
         tc = datetime.fromisoformat(c.entry)
         return all(abs((tc - datetime.fromisoformat(x.entry)).total_seconds()) >= MIN_GAP_MIN * 60 for x in chosen)
 
-    for candidate in cands:
-        if len(chosen) >= MAX_LIST:
-            break
-        if fits(candidate):
-            chosen.append(candidate)
+    if strategy_mode == "pulse":
+        # Balanced list: four strongest chronological candidates per top pair.
+        for pair in pulse_pairs:
+            pair_chosen = 0
+            for candidate in cands:
+                if candidate.pair != pair or pair_chosen >= 4:
+                    continue
+                if fits(candidate):
+                    chosen.append(candidate)
+                    pair_chosen += 1
+    else:
+        for candidate in cands:
+            if len(chosen) >= MAX_LIST:
+                break
+            if fits(candidate):
+                chosen.append(candidate)
 
     display_start = start if window else slots[0]
     display_end = end if window else slots[-1] + timedelta(minutes=1)
