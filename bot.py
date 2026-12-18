@@ -321,6 +321,7 @@ STEP_MARKET_MARKUP = InlineKeyboardMarkup([
 ])
 STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
     [btn("🤖 Auto (AI) · All Strategies", "strat:auto", "success")],
+    [btn("☑️ Manual Select Strategies", "manualstrat", "primary")],
     [btn("🕒 Time of Day", "strat:time", "primary"), btn("📈 Trend", "strat:trend", "primary")],
     [btn("↩️ Mean Reversion", "strat:meanrev", "primary")],
     [btn("📊 RSI", "strat:rsi", "primary"), btn("📈 EMA Cross", "strat:ema", "primary")],
@@ -328,6 +329,17 @@ STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
     [btn("⚡ Pulse", "strat:pulse", "success")],
     [btn("Back to Market", "strategyback", "danger")],
 ])
+
+STRATEGY_OPTIONS = (("time", "Time of Day"), ("trend", "Trend"), ("meanrev", "Mean Reversion"),
+                    ("rsi", "RSI"), ("ema", "EMA Cross"), ("streak", "Candle Streak"), ("pulse", "Pulse"))
+
+def manual_strategy_markup(selected):
+    rows = []
+    for key, label in STRATEGY_OPTIONS:
+        mark = "✅ " if key in selected else "▫️ "
+        rows.append([btn(mark + label, f"ms:{key}", "success" if key in selected else "primary")])
+    rows.extend([[btn("Done", "msdone", "success")], [btn("Back", "strategyback", "danger")]])
+    return InlineKeyboardMarkup(rows)
 
 
 STEP2_MARKUP = InlineKeyboardMarkup([
@@ -354,6 +366,8 @@ def step2_text(st: dict) -> str:
 
 
 def strategy_label(mode: str) -> str:
+    if isinstance(mode, list):
+        return "MANUAL · " + ", ".join(strategy_label(item) for item in mode)
     return {"auto": "AUTO (AI) · ALL STRATEGIES", "time": "TIME OF DAY",
             "trend": "TREND", "meanrev": "MEAN REVERSION", "rsi": "RSI",
             "ema": "EMA CROSS", "streak": "CANDLE STREAK", "pulse": "PULSE"}.get(mode, "AUTO (AI)")
@@ -363,7 +377,7 @@ def strategy_text(st: dict) -> str:
     return ("▬▬ STRATEGY SELECTION ▬▬\n" + LINE + "\n"
             f"🌐 MARKET: {mlabel(st['market'])}\n"
             f"🎯 PAYOUT FILTER: >= {st.get('minp', MIN_PAYOUT):.0f}%\n"
-            "🧠 Choose a strategy below. Pulse uses Supertrend (10, 3).")
+            "🧠 Choose Auto, one strategy, or manually select several. Pulse uses Supertrend (10, 3).")
 
 
 def manual_text(st: dict) -> str:
@@ -2230,6 +2244,27 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         st["strategy"] = strategy
         await show(q, step2_text(st), STEP2_MARKUP)
+    elif data == "manualstrat":
+        st["strategy"] = []
+        await show(q, strategy_text(st) + "\n\nSelect one or more strategies:", manual_strategy_markup(st["strategy"]))
+    elif data.startswith("ms:"):
+        strategy = data.split(":", 1)[1]
+        if not st or strategy not in dict(STRATEGY_OPTIONS):
+            await q.answer("Unknown strategy", show_alert=True)
+            return
+        selected = st.setdefault("strategy", [])
+        if not isinstance(selected, list):
+            selected = st["strategy"] = []
+        if strategy in selected:
+            selected.remove(strategy)
+        else:
+            selected.append(strategy)
+        await show(q, strategy_text(st) + "\n\nSelect one or more strategies:", manual_strategy_markup(selected))
+    elif data == "msdone":
+        if not st or not isinstance(st.get("strategy"), list) or not st["strategy"]:
+            await q.answer("Select at least one strategy.", show_alert=True)
+            return
+        await show(q, step2_text(st), STEP2_MARKUP)
 
     elif data.startswith("fm:") or data.startswith("fp:"):   # market chosen (fp = with a payout filter override)
         parts = data.split(":")
@@ -2521,7 +2556,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins(:\d+)?|:supertrend)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|strat:(auto|time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins(:\d+)?|:supertrend)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|payoutback|brokerback|strategyback|manualstrat|ms:(time|trend|meanrev|rsi|ema|streak|pulse)|msdone|strat:(auto|time|trend|meanrev|rsi|ema|streak|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:\d+|fmt|fh:\d+|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3

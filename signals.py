@@ -668,9 +668,16 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     hours = hours or FUTURE_HOURS
     max_pairs = max_pairs or AUTO_MAX_PAIRS
     strategy_names = ("time", "trend", "meanrev", "rsi", "ema", "streak", "pulse")
-    if strategy_mode not in ("auto", *strategy_names):
+    if strategy_mode == "auto":
+        strategies = strategy_names
+    elif isinstance(strategy_mode, (list, tuple)):
+        strategies = tuple(dict.fromkeys(strategy_mode))
+        if not strategies or any(strategy not in strategy_names for strategy in strategies):
+            raise ValueError(f"Unknown strategy mode: {strategy_mode}")
+    elif strategy_mode in strategy_names:
+        strategies = (strategy_mode,)
+    else:
         raise ValueError(f"Unknown strategy mode: {strategy_mode}")
-    strategies = strategy_names if strategy_mode == "auto" else (strategy_mode,)
     pulse_confidence_floor = 0.80
     rates = ((min_conf / 100,) if min_conf is not None
              else PATTERN_FILTER_RATES or (MIN_RATE,))
@@ -694,7 +701,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
         ranked = sorted(selected, key=lambda m: (-_payout(m), m["symbol"]))
     else:
         ranked = ranked[:max_pairs]
-    if strategy_mode == "pulse":
+    if strategies == ("pulse",):
         # Pulse runs on the three best currently eligible pairs by payout.
         ranked = sorted(ranked, key=lambda item: (-_payout(item), item["symbol"]))[:3]
         pulse_pairs = [item["symbol"] for item in ranked]
@@ -766,6 +773,21 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                 sides = slot_votes.get(ts.hour * 60 + ts.minute, {})
                 if not sides:
                     continue
+                if len(strategies) > 1 and strategy_mode != "auto":
+                    for selected_strategy in strategies:
+                        strategy_side = next((side for side, votes in sides.items() if selected_strategy in votes), None)
+                        if strategy_side is None:
+                            continue
+                        vote = sides[strategy_side][selected_strategy]
+                        learner_wins, learner_losses = learning_profiles[selected_strategy].get(
+                            (pr, (ts.hour * 60 + ts.minute) // 15, strategy_side), (0, 0))
+                        learner_n = learner_wins + learner_losses
+                        cands.append(Signal(
+                            pr, ts.isoformat(), strategy_side, payout=payouts[pr], name=names[pr], broker=broker,
+                            model_score=vote[1] * 100, ta_votes=1, learner_n=learner_n,
+                            learner_rate=(learner_wins + 1) / (learner_n + 2) * 100,
+                            strategy=selected_strategy, filter_rate=vote[0]))
+                    continue
                 ranked_sides = sorted(
                     sides.items(),
                     key=lambda item: (len(item[1]),
@@ -810,7 +832,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     # outcomes; spacing remains enforced so listed entries can be traded in order.
     unique_candidates = {}
     for candidate in cands:
-        key = (candidate.pair, candidate.entry)
+        key = (candidate.pair, candidate.entry, candidate.strategy) if len(strategies) > 1 and strategy_mode != "auto" else (candidate.pair, candidate.entry)
         current = unique_candidates.get(key)
         candidate_rank = (candidate.ta_votes, candidate.filter_rate,
                           candidate.learner_rate, candidate.learner_n, candidate.model_score)
@@ -819,7 +841,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
         if current is None or candidate_rank > current_rank:
             unique_candidates[key] = candidate
     cands = list(unique_candidates.values())
-    if strategy_mode == "pulse":
+    if strategies == ("pulse",):
         cands = [candidate for candidate in cands
                  if candidate.model_score >= pulse_confidence_floor * 100
                  and candidate.filter_rate >= pulse_confidence_floor]
@@ -829,9 +851,12 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
 
     def fits(c) -> bool:
         tc = datetime.fromisoformat(c.entry)
+        if len(strategies) > 1 and strategy_mode != "auto":
+            return all(x.strategy != c.strategy or abs((tc - datetime.fromisoformat(x.entry)).total_seconds()) >= MIN_GAP_MIN * 60
+                       for x in chosen)
         return all(abs((tc - datetime.fromisoformat(x.entry)).total_seconds()) >= MIN_GAP_MIN * 60 for x in chosen)
 
-    if strategy_mode == "pulse":
+    if strategies == ("pulse",):
         # Balanced list: four strongest chronological candidates per top pair.
         for pair in pulse_pairs:
             pair_chosen = 0
@@ -855,7 +880,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     lines = [f"▬▬ {BOT_NAME.upper()} FUTURE SIGNALS ▬▬", f"BROKER: {'POCKET OPTION' if broker == 'pocket_option' else 'QUOTEX'}", LINE,
              f"📅 - {w_start.strftime('%Y-%m-%d')}",
              f"⏱ {w_start.strftime('%H:%M')} - {w_end.strftime('%H:%M')} {tz_label()}",
-              f"🎯 STRATEGY: {'AUTO (AI) · ALL STRATEGIES' if strategy_mode == 'auto' else strategy_mode.upper()}",
+              f"🎯 STRATEGY: {'AUTO (AI) · ALL STRATEGIES' if strategy_mode == 'auto' else ', '.join(x.upper() for x in strategies)}",
               f"🎯 AUTO FILTER SCAN: {', '.join(f'{x:.0%}' for x in rates)}",
              f"🔎 PAIR COVERAGE: {sum(not m['symbol'].endswith('_otc') for m in ranked)} REAL · "
              f"{sum(m['symbol'].endswith('_otc') for m in ranked)} OTC", LINE,
