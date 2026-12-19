@@ -212,13 +212,15 @@ def find_patterns(df: pd.DataFrame | None, min_rate: float = MIN_RATE):
     return detail, oos
 
 
-def pulse_direction(frame: pd.DataFrame | None, broker: str = "quotex") -> str | None:
-    """Read the latest closed Supertrend state with earlier candles for warmup."""
+def pulse_direction(frame: pd.DataFrame | None, broker: str = "quotex", include_forming: bool = False) -> str | None:
+    """Read Supertrend with optional use of the current forming candle."""
     import backtest
     if frame is None or frame.empty:
         return None
     cutoff = datetime.utcnow() + timedelta(hours=6 if broker == "pocket_option" else FEED_UTC)
-    closed = frame.loc[frame.index + pd.Timedelta(minutes=1) <= cutoff]
+    candle_end = frame.index + (pd.Timedelta(minutes=1) if CANDLE_TIME_IS_OPEN else pd.Timedelta(0))
+    limit = cutoff + (timedelta(minutes=1) if include_forming and CANDLE_TIME_IS_OPEN else timedelta(0))
+    closed = frame.loc[candle_end <= limit]
     if len(closed) < 40:
         return None
     recent = backtest.sig_supertrend(closed, period=10, multiplier=3).tail(10)
@@ -226,9 +228,9 @@ def pulse_direction(frame: pd.DataFrame | None, broker: str = "quotex") -> str |
     return "CALL" if direction > 0 else "PUT" if direction < 0 else None
 
 
-async def live_pulse_direction(session, pair: str, broker: str) -> str | None:
+async def live_pulse_direction(session, pair: str, broker: str, include_forming: bool = False) -> str | None:
     payload = await feed.api_get(session, "/candles", broker=broker, pair=pair, count=100)
-    return pulse_direction(feed.parse_candles(payload, broker), broker)
+    return pulse_direction(feed.parse_candles(payload, broker), broker, include_forming)
 
 
 def confirmed_setup(df: pd.DataFrame, live: pd.DataFrame, broker: str, min_rate: float,

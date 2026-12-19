@@ -2203,7 +2203,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             groups.setdefault((signal.broker or "quotex", signal.pair), []).append(signal)
         for (broker, pair), group in groups.items():
             try:
-                side = await signals.live_pulse_direction(session, pair, broker)
+                side = await signals.live_pulse_direction(session, pair, broker, include_forming=True)
                 if side is None:
                     errors.append(pair)
                     continue

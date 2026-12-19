@@ -316,13 +316,19 @@ def sig_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 3.0) 
     high, low, close = df["high"], df["low"], df["close"]
     previous_close = close.shift(1)
     tr = pd.concat([high-low, (high-previous_close).abs(), (low-previous_close).abs()], axis=1).max(axis=1)
-    atr = tr.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
+    atr = pd.Series(np.nan, index=df.index, dtype=float)
+    if len(tr) >= period:
+        atr.iloc[period - 1] = tr.iloc[:period].mean()
+        for i in range(period, len(tr)):
+            atr.iloc[i] = (atr.iloc[i - 1] * (period - 1) + tr.iloc[i]) / period
     midpoint = (high + low) / 2
     upper = midpoint + multiplier * atr
     lower = midpoint - multiplier * atr
     final_upper, final_lower = upper.copy(), lower.copy()
-    direction = pd.Series(1, index=df.index, dtype=int)
-    for i in range(1, len(df)):
+    direction = pd.Series(0, index=df.index, dtype=int)
+    if len(df) >= period:
+        direction.iloc[period - 1] = -1
+    for i in range(period, len(df)):
         if pd.isna(atr.iloc[i]):
             continue
         final_upper.iloc[i] = upper.iloc[i] if (upper.iloc[i] < final_upper.iloc[i-1] or close.iloc[i-1] > final_upper.iloc[i-1]) else final_upper.iloc[i-1]
