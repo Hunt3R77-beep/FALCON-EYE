@@ -236,7 +236,7 @@ async def live_pulse_direction(session, pair: str, broker: str, include_forming:
 def supertrend_target(side: str | None, strategy: str, broker: str) -> str | None:
     if side is None:
         return None
-    reverse = strategy == "reversal" or (strategy == "pulse" and broker == "quotex")
+    reverse = strategy == "reversal"
     return ("PUT" if side == "CALL" else "CALL") if reverse else side
 
 
