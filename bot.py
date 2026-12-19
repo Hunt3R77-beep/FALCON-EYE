@@ -333,6 +333,12 @@ STEP_MARKET_MARKUP = InlineKeyboardMarkup([
     [btn("Both (OTC + Real)", "fm:both", "primary")],
     [btn("Back", "payoutback", "danger")],
 ])
+ASSET_MARKUP = InlineKeyboardMarkup([
+    [btn("Currencies", "asset:currencies", "primary"), btn("Crypto", "asset:crypto", "primary")],
+    [btn("Commodities", "asset:commodities", "primary"), btn("Stocks", "asset:stocks", "primary")],
+    [btn("Indices", "asset:indices", "primary"), btn("All Assets", "asset:all", "success")],
+    [btn("Back to Market", "assetback", "danger")],
+])
 STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
     [btn("🕒 Time of Day", "strat:time", "primary"), btn("📈 Trend", "strat:trend", "primary")],
     [btn("Trend Reversal", "strat:reversal", "primary")],
@@ -1955,7 +1961,7 @@ async def show(q, text: str, markup, parse_mode: str | None = None) -> None:
 
 async def generate_from_state(q, session, st: dict, application, owner_id: int,
                               hours: int | None = None, minutes: int | None = None, window=None) -> None:
-    pairs = None if st["mode"] == "auto" else sorted(st["sel"])
+    pairs = (st["elig"] if st.get("asset", "all") != "all" else None) if st["mode"] == "auto" else sorted(st["sel"])
     pro_auto = st.get("scan_mode") == "pro_auto"
     await run_future(q.message, q.message.chat_id, session, hours, st["market"],
                      status_msg=q.message, pairs=pairs, minutes=minutes,
@@ -2317,6 +2323,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                    else "No saved lists yet.", InlineKeyboardMarkup(rows))
     elif data == "strategyback":
         state = st or {}
+        if state.get("selected_market"):
+            await show(q, f"{MARKET_NAME[state['selected_market']].upper()} · Select asset category:", ASSET_MARKUP)
+            return
         await show(q, GEN_HEADER + f"BROKER: {'POCKET OPTION' if state.get('broker') == 'pocket_option' else 'QUOTEX'}\n"
                    f"PAYOUT FILTER: >= {state.get('minp', MIN_PAYOUT):.0f}%\n👉 Step 3: Select Market Type:",
                    STEP_MARKET_MARKUP)
@@ -2327,9 +2336,22 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         st["strategy"] = strategy
         await show(q, step2_text(st), STEP2_MARKUP)
-    elif data.startswith("fm:") or data.startswith("fp:"):   # market chosen (fp = with a payout filter override)
+    elif data.startswith("fm:"):
+        market = data.split(":", 1)[1]
+        if not st or market not in MARKET_NAME:
+            await q.answer("Select a broker and market first.", show_alert=True)
+            return
+        st["selected_market"] = market
+        await show(q, f"{MARKET_NAME[market].upper()} · Select asset category:", ASSET_MARKUP)
+    elif data == "assetback":
+        await show(q, "Select market type:", STEP_MARKET_MARKUP)
+    elif data.startswith("asset:") or data.startswith("fp:"):
         parts = data.split(":")
-        market = parts[1]
+        asset = parts[1] if data.startswith("asset:") else "all"
+        market = (st or {}).get("selected_market") if data.startswith("asset:") else parts[1]
+        if asset not in (*signals.ASSET_TYPES, "all"):
+            await q.answer("Unknown asset category", show_alert=True)
+            return
         minp = float(parts[2]) if data.startswith("fp:") else (st or {}).get("minp", MIN_PAYOUT)
         if market not in MARKET_NAME:
             await q.answer("Unknown market type", show_alert=True)
@@ -2344,8 +2366,11 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await show(q, GEN_HEADER + f"Couldn't load {broker.replace('_', ' ').title()} markets. Please try again.", STEP_MARKET_MARKUP)
             return
         elig = signals.eligible_pairs(open_m, market, minp)
+        if asset != "all":
+            elig = [item for item in elig if signals.asset_type(item) == asset]
         scan_mode = (st or {}).get("scan_mode", "normal")
-        flow[chat_id] = st = {"broker": broker, "market": market, "mode": "auto", "page": 0, "sel": set(), "minp": minp,
+        flow[chat_id] = st = {"broker": broker, "market": market, "asset": asset, "selected_market": market,
+                              "mode": "auto", "page": 0, "sel": set(), "minp": minp,
                               "strategy": "auto", "scan_mode": scan_mode,
                               "elig": [m["symbol"] for m in elig],
                               "pay": {m["symbol"]: signals._payout(m) for m in elig}}
@@ -2508,7 +2533,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if st.get("scan_mode") == "pro_manual":
             await update.message.reply_text(confidence_text(st), reply_markup=confidence_markup())
         else:
-            pairs = None if st["mode"] == "auto" else sorted(st["sel"])
+            pairs = (st["elig"] if st.get("asset", "all") != "all" else None) if st["mode"] == "auto" else sorted(st["sel"])
             await run_future(update.message, chat_id, session, None, st["market"], pairs=pairs,
                              window=win, min_payout=st.get("minp"),
                              broker=st.get("broker", "quotex"), strategy_mode=st.get("strategy", "auto"),
@@ -2653,7 +2678,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(time|trend|reversal|pullback|breakout|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(time|trend|reversal|pullback|breakout|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3

@@ -762,6 +762,36 @@ def _payout(market: dict, default: float = 0.0) -> float:
         return default
 
 
+ASSET_TYPES = ("currencies", "crypto", "commodities", "stocks", "indices")
+
+
+def asset_type(market: dict) -> str:
+    """Classify broker metadata, with symbol fallbacks for feeds without categories."""
+    aliases = {"currencies": "currencies", "currency": "currencies", "forex": "currencies", "fx": "currencies",
+               "crypto": "crypto", "cryptocurrency": "crypto", "cryptocurrencies": "crypto",
+               "commodity": "commodities", "commodities": "commodities", "stock": "stocks", "stocks": "stocks",
+               "shares": "stocks", "equities": "stocks", "index": "indices", "indices": "indices"}
+    for key in ("category", "asset_type", "asset_class", "type", "group"):
+        value = market.get(key)
+        if isinstance(value, str) and value.strip().lower() in aliases:
+            return aliases[value.strip().lower()]
+    symbol = str(market.get("symbol", "")).upper().removesuffix("_OTC")
+    compact = re.sub(r"[^A-Z0-9]", "", symbol)
+    if compact in {"BTC", "ETH", "LTC", "XRP", "SOL", "DOGE", "BCH"} or any(
+            compact.startswith(x) for x in ("BTC", "ETH", "LTC", "XRP", "SOL", "DOGE", "BCH", "ADA", "DOT")):
+        return "crypto"
+    if any(compact.startswith(x) for x in ("XAU", "XAG", "OIL", "WTI", "BRENT", "GOLD", "SILVER", "NATGAS")):
+        return "commodities"
+    if any(compact.startswith(x) for x in ("SPX", "SP500", "US30", "US100", "NAS", "DAX", "FTSE", "NIKKEI", "DJI")):
+        return "indices"
+    if compact in {"AAPL", "MSFT", "AMZN", "GOOG", "GOOGL", "META", "TSLA", "NVDA", "NFLX", "AMD", "INTC", "BABA", "DIS", "BA", "IBM", "JPM", "V", "MA"}:
+        return "stocks"
+    currencies = {"USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD", "SGD", "HKD", "TRY", "ZAR", "MXN", "INR", "BRL", "IDR", "PHP", "NGN", "PKR", "EGP", "AED", "SAR", "THB", "PLN", "NOK", "SEK", "DKK", "CZK", "HUF", "RON", "KRW", "CNH", "CNY"}
+    if len(compact) == 6 and compact[:3] in currencies and compact[3:] in currencies:
+        return "currencies"
+    return "other"
+
+
 def eligible_pairs(open_m: dict, market: str = "both", min_payout: float | None = None) -> list[dict]:
     """Return open pairs meeting the selected payout floor and market type."""
     mp = MIN_PAYOUT if min_payout is None else min_payout
@@ -816,6 +846,8 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     if pairs is not None:
         chosen_set = set(pairs)
         ranked = [m for m in ranked if m["symbol"] in chosen_set]
+    elif strategies == ("pulse",):
+        pass  # Scan every eligible pair for Pulse.
     elif market == "both" and len(ranked) > max_pairs:
         # Preserve real-market coverage: one combined payout sort can let OTC pairs
         # consume the entire auto-scan cap before any real pair is analyzed.
@@ -831,8 +863,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     else:
         ranked = ranked[:max_pairs]
     if strategies == ("pulse",):
-        # Pulse runs on the three best currently eligible pairs by payout.
-        ranked = sorted(ranked, key=lambda item: (-_payout(item), item["symbol"]))[:3]
+        ranked = sorted(ranked, key=lambda item: (-_payout(item), item["symbol"]))
         pulse_pairs = [item["symbol"] for item in ranked]
     else:
         pulse_pairs = []
@@ -1035,7 +1066,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
         return all(abs((tc - datetime.fromisoformat(x.entry)).total_seconds()) >= minimum_gap * 60 for x in chosen)
 
     if strategies == ("pulse",):
-        # Balance the requested quantity across the three highest-payout pairs.
+        # Balance candidates across eligible pairs in payout order.
         by_pair = {pair: [candidate for candidate in cands if candidate.pair == pair]
                    for pair in pulse_pairs}
         cursors = {pair: 0 for pair in pulse_pairs}
