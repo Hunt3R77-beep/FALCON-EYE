@@ -212,36 +212,25 @@ def find_patterns(df: pd.DataFrame | None, min_rate: float = MIN_RATE):
     return detail, oos
 
 
-def pulse_direction(frame: pd.DataFrame | None, broker: str = "quotex", include_forming: bool = False,
-                    confirm_three: bool = False) -> str | None:
+def pulse_direction(frame: pd.DataFrame | None, broker: str = "quotex", include_forming: bool = False) -> str | None:
     """Read Supertrend with optional use of the current forming candle."""
     import backtest
     if frame is None or frame.empty:
         return None
     cutoff = datetime.utcnow() + timedelta(hours=6 if broker == "pocket_option" else FEED_UTC)
     candle_end = frame.index + (pd.Timedelta(minutes=1) if CANDLE_TIME_IS_OPEN else pd.Timedelta(0))
-    limit = cutoff + (timedelta(minutes=1) if include_forming and CANDLE_TIME_IS_OPEN else timedelta(0))
+    limit = cutoff.replace(second=0, microsecond=0) + timedelta(minutes=1) if include_forming else cutoff
     closed = frame.loc[candle_end <= limit]
     if len(closed) < 40:
         return None
     recent = backtest.sig_supertrend(closed, period=10, multiplier=3).tail(10)
-    if confirm_three:
-        last = recent.tail(3)
-        if len(last) < 3 or last.nunique() != 1 or int(last.iloc[-1]) == 0:
-            return None
-        if not closed.index[-3:].to_series().diff().dropna().dt.total_seconds().eq(60).all():
-            return None
-        last_end = closed.index[-1] + (timedelta(minutes=1) if CANDLE_TIME_IS_OPEN else timedelta(0))
-        if (cutoff - last_end).total_seconds() > 120:
-            return None
     direction = int(recent.iloc[-1])
     return "CALL" if direction > 0 else "PUT" if direction < 0 else None
 
 
-async def live_pulse_direction(session, pair: str, broker: str, include_forming: bool = False,
-                               confirm_three: bool = False) -> str | None:
+async def live_pulse_direction(session, pair: str, broker: str, include_forming: bool = False) -> str | None:
     payload = await feed.api_get(session, "/candles", broker=broker, pair=pair, count=100)
-    return pulse_direction(feed.parse_candles(payload, broker), broker, include_forming, confirm_three)
+    return pulse_direction(feed.parse_candles(payload, broker), broker, include_forming)
 
 
 def confirmed_setup(df: pd.DataFrame, live: pd.DataFrame, broker: str, min_rate: float,
@@ -920,7 +909,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                     log.exception("Live breakout candles unavailable for %s", pr)
             if any(s in strategies for s in ("pulse", "time", *TREND_STRATEGIES)):
                 try:
-                    live_side = await live_pulse_direction(session, pr, broker, confirm_three=True)
+                    live_side = await live_pulse_direction(session, pr, broker, include_forming=True)
                 except Exception:
                     log.exception("Live Pulse direction unavailable for %s", pr)
             return pr, frame, live_side, breakout_frame
@@ -1077,7 +1066,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                 pass
     if used == 0:
         if strategies == ("pulse",):
-            return "No eligible Pulse pair has three matching recent closed Supertrend candles.", [], None
+            return "No eligible Pulse pair has a current Supertrend direction available.", [], None
         return f"Couldn't load {broker.replace('_', ' ').title()} history for any eligible pair (check /diag and the broker feed status).", [], None
 
     # Rank by model agreement, pattern strength and (when available) prior user
@@ -1163,7 +1152,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
              f"📅 - {w_start.strftime('%Y-%m-%d')}",
              f"⏱ {w_start.strftime('%H:%M')} - {w_end.strftime('%H:%M')} {tz_label()}",
               f"🎯 STRATEGY: {'AUTO (AI) · ALL STRATEGIES' if strategy_mode == 'auto' else ', '.join(x.upper() for x in strategies)}",
-              f"🎯 FILTER SCAN: {('Time/Trend 78–90% · ' if any(s in strategies for s in ('time', *TREND_STRATEGIES)) else '')}{', '.join(f'{x:.0%}' for x in rates) if any(s not in ('time', 'pulse', *TREND_STRATEGIES) for s in strategies) else ''}{'Pulse: 3 closed candles' if 'pulse' in strategies else ''}",
+              f"🎯 FILTER SCAN: {('Time/Trend 78–90% · ' if any(s in strategies for s in ('time', *TREND_STRATEGIES)) else '')}{', '.join(f'{x:.0%}' for x in rates) if any(s not in ('time', 'pulse', *TREND_STRATEGIES) for s in strategies) else ''}{'Pulse: current Supertrend' if 'pulse' in strategies else ''}",
              f"🔎 PAIR COVERAGE: {sum(not m['symbol'].endswith('_otc') for m in ranked)} REAL · "
              f"{sum(m['symbol'].endswith('_otc') for m in ranked)} OTC", LINE,
              "<pre>" + html.escape(f"{'PAIR':<13} {'PAY%':>4} {'MOD':<4} {'F':>2} {'AG':>4} {'TIME':>5} {'SIDE':<4} {'RES':<3}"),
