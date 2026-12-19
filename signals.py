@@ -1385,6 +1385,18 @@ def update_saved_list_by_id(chat_id: int, list_id: int, sigs: list[Signal], **fi
     return False
 
 
+def update_list_fields(chat_id: int, list_id: int, **fields) -> bool:
+    db = _db()
+    chat = _chat(db, chat_id)
+    for item in chat["lists"]:
+        if item["id"] == list_id:
+            item.update(fields)
+            db[str(chat_id)] = chat
+            _write(db)
+            return True
+    return False
+
+
 def load_list(chat_id: int) -> list[Signal]:
     return load_active(chat_id)[1]
 

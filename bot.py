@@ -17,6 +17,7 @@ import aiohttp
 import pandas as pd
 from dotenv import load_dotenv
 from telegram import InputFile, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ApplicationHandlerStop, ContextTypes, MessageHandler,
                           TypeHandler, filters)
@@ -1823,7 +1824,7 @@ async def edit_summary(q, chat_id: int, session) -> None:
         await q.answer("No saved list yet.", show_alert=True)
         return
     try:
-        await sync_list_supertrend(session, chat_id, meta, sigs)
+        changes, _ = await sync_list_supertrend(session, chat_id, meta, sigs)
         meta, sigs = signals.load_saved_list(chat_id, meta["id"])
         await signals.check_signals(session, sigs)
         signals.update_active(chat_id, sigs)
@@ -1831,19 +1832,19 @@ async def edit_summary(q, chat_id: int, session) -> None:
         await q.answer(f"Check failed: {e}"[:190], show_alert=True)
         return
     extra = await pnl_update(user_id, meta["id"], meta, sigs, session)
+    if changes:
+        await publish_supertrend_changes(q.get_bot(), chat_id, meta["id"])
     await maybe_send_future_session_report(q.get_bot(), chat_id, meta, sigs, session)
     text = signals.format_summary(meta, sigs, extra)[:4090]
     visible_text = html.unescape(re.sub(r"</?pre>", "", text))
     if visible_text.strip() == (msg.text or "").strip():
         await q.answer("No new results yet")        # identical text: Telegram would reject the edit anyway
-        await send_supertrend_changes(msg, meta)
         return
     try:
         await msg.edit_text(text, reply_markup=summary_markup(chat_id), parse_mode="HTML")
     except Exception as e:                           # e.g. "message is not modified"
         log.info("summary edit skipped: %s", e)
     await q.answer()
-    await send_supertrend_changes(msg, meta)
 
 
 async def run_checker(message, chat_id: int, session) -> None:
@@ -1883,7 +1884,6 @@ async def run_checker_for_broker(message, chat_id: int, session, broker: str) ->
     label = "POCKET OPTION" if broker == "pocket_option" else "QUOTEX"
     availability = await checker_pair_availability(session, sigs, broker)
     await send_summary(message, chat_id, signals.format_summary(meta, sigs, [f"BROKER: {label}", *availability, *extra]))
-    await send_supertrend_changes(message, meta)
 
 
 async def checker_pair_availability(session, sigs, broker):
@@ -1954,20 +1954,13 @@ async def scan_generated_supertrends(session, bot):
             if not str(raw_id).lstrip("-").isdigit():
                 continue
             chat_id = int(raw_id)
-            notices = []
             for meta in signals.list_saved(chat_id):
                 if meta.get("origin") != "bot_generated":
                     continue
                 sigs = [signals.Signal(**item) for item in meta.get("signals", [])]
                 changes, _ = await sync_list_supertrend(session, chat_id, meta, sigs, cache)
                 if changes:
-                    notices.extend([f"List #{meta['id']}", *changes])
-            if notices:
-                try:
-                    for part in signals.chunks("SUPERTREND DIRECTION CHANGES\n" + "\n".join(notices)):
-                        await bot.send_message(chat_id, part)
-                except Exception:
-                    log.exception("Couldn't send Supertrend changes to chat %s", chat_id)
+                    await publish_supertrend_changes(bot, chat_id, meta["id"])
     except Exception:
         log.exception("Periodic Supertrend scan failed")
 
@@ -1980,11 +1973,34 @@ def supertrend_change_lines(meta):
     return ["SUPERTREND DIRECTION CHANGES", *changes[-10:]] if changes else []
 
 
-async def send_supertrend_changes(message, meta):
+async def publish_supertrend_changes(bot, chat_id: int, list_id: int):
+    active, _ = signals.load_active(chat_id)
+    if not active or active["id"] != list_id:
+        return
+    meta, _ = signals.load_saved_list(chat_id, list_id)
     lines = supertrend_change_lines(meta)
-    if lines:
-        for part in signals.chunks("\n".join(lines)):
-            await message.reply_text(part)
+    if not lines:
+        return
+    text = f"List #{list_id}\n" + "\n".join(lines)
+    if text == meta.get("supertrend_notice_text"):
+        return
+    message_id = meta.get("supertrend_notice_id")
+    try:
+        if message_id:
+            try:
+                await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text)
+            except BadRequest as exc:
+                reason = str(exc).lower()
+                if "message is not modified" not in reason:
+                    if "not found" not in reason and "can't be edited" not in reason:
+                        raise
+                    message_id = None
+        if not message_id:
+            sent = await bot.send_message(chat_id=chat_id, text=text)
+            message_id = sent.message_id
+        signals.update_list_fields(chat_id, list_id, supertrend_notice_id=message_id, supertrend_notice_text=text)
+    except Exception:
+        log.exception("Couldn't update Supertrend notice for chat %s list %s", chat_id, list_id)
 
 
 async def future_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2250,13 +2266,12 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         changes, errors = await sync_list_supertrend(session, chat_id, meta, sigs)
         meta, sigs = signals.load_saved_list(chat_id, meta["id"])
         note = f"Supertrend refreshed · {len(changes)} pending direction(s) changed."
-        details = [note, *supertrend_change_lines(meta)]
         if errors:
-            details.append("Data unavailable for: " + ", ".join(dict.fromkeys(errors)))
+            note += " · Data unavailable: " + ", ".join(dict.fromkeys(errors))
         await q.answer(note[:190], show_alert=True)
         await show(q, signals.format_summary(meta, sigs), summary_markup(chat_id), parse_mode="HTML")
-        for part in signals.chunks("\n".join(details)):
-            await q.message.reply_text(part)
+        if changes:
+            await publish_supertrend_changes(q.get_bot(), chat_id, meta["id"])
     elif data.startswith("checker:removenonwins"):
         if user.id not in accounts.ADMIN_IDS:
             await q.answer("This action is available for admin manual lists only.", show_alert=True)
