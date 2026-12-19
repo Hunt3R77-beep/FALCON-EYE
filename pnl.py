@@ -145,8 +145,7 @@ async def refresh_all(uid: int, session) -> None:
         for sg in lst["signals"]:
             age = (now - datetime.fromisoformat(sg["entry"])).total_seconds()
             otc_low_payout = sg.get("pair", "").lower().endswith("_otc") and float(sg.get("payout") or 0) < 80
-            real_avoid = sg["result"] == "AVOID" and not sg.get("pair", "").lower().endswith("_otc")
-            if (sg["result"] in ("PENDING", "MTG_WAIT", "NO DATA") or real_avoid) and not otc_low_payout and 70 <= age <= 16 * 3600:
+            if sg["result"] in ("PENDING", "MTG_WAIT", "NO DATA", "AVOID") and 70 <= age <= 16 * 3600:
                 todo.append(sg)
     if not todo:
         return
@@ -184,7 +183,7 @@ def replay(a: dict) -> dict:
         for s in sorted(lst["signals"], key=lambda x: x["entry"]):
             r = s["result"]
             otc_low_payout = s.get("pair", "").lower().endswith("_otc") and s.get("payout", 0) < 80
-            if otc_low_payout or r == "AVOID":
+            if r == "AVOID" or (otc_low_payout and r not in ("WIN", "WIN1")):
                 row["skipped"] += 1
                 continue
             if blocked:
