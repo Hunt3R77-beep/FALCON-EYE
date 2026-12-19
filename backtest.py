@@ -235,31 +235,61 @@ def sig_trend(df: pd.DataFrame, fast: int = 9, slow: int = 21,
     return out
 
 
-def sig_pullback(df: pd.DataFrame, fast: int = 9, slow: int = 21) -> pd.Series:
-    """Enter after price pulls back through the fast EMA and closes back with trend."""
+def sig_pullback(df: pd.DataFrame, fast: int = 9, slow: int = 21,
+                 pullback_bars: int = 5, tolerance_atr: float = 0.15) -> pd.Series:
+    """Confirm a candle with trend after a recent touch of either EMA."""
     close = df["close"]
     fast_line = close.ewm(span=fast, adjust=False).mean()
     slow_line = close.ewm(span=slow, adjust=False).mean()
+    high, low, opening = df["high"], df["low"], df["open"]
+    tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
+    tolerance = tr.rolling(14).mean() * tolerance_atr
     uptrend, downtrend = fast_line > slow_line, fast_line < slow_line
-    bullish = uptrend & (close.shift(1) <= fast_line.shift(1)) & (close > fast_line)
-    bearish = downtrend & (close.shift(1) >= fast_line.shift(1)) & (close < fast_line)
+    lower_band = pd.concat([fast_line, slow_line], axis=1).min(axis=1)
+    upper_band = pd.concat([fast_line, slow_line], axis=1).max(axis=1)
+    touched_up = uptrend & (low <= upper_band + tolerance) & (low >= lower_band - tolerance)
+    touched_down = downtrend & (high >= lower_band - tolerance) & (high <= upper_band + tolerance)
+    recent_up = touched_up.shift(1, fill_value=False).rolling(pullback_bars, min_periods=1).max().astype(bool)
+    recent_down = touched_down.shift(1, fill_value=False).rolling(pullback_bars, min_periods=1).max().astype(bool)
+    bullish = uptrend & recent_up & (close > fast_line) & (close > opening)
+    bearish = downtrend & recent_down & (close < fast_line) & (close < opening)
+    bullish = bullish & ~bullish.shift(1, fill_value=False)
+    bearish = bearish & ~bearish.shift(1, fill_value=False)
     out = pd.Series(np.select([bullish, bearish], [1, -1], default=0), index=df.index)
     out.iloc[:slow * 3] = 0
     return out
 
 
-def sig_breakout_retest(df: pd.DataFrame, lookback: int = 20, tolerance_atr: float = 0.15) -> pd.Series:
-    """Enter when price retests a prior range breakout level and closes back beyond it."""
+def sig_breakout_retest(df: pd.DataFrame, lookback: int = 20, tolerance_atr: float = 0.15,
+                        retest_bars: int = 5) -> pd.Series:
+    """Confirm the first retest within five candles of a range breakout."""
     high, low, close = df["high"], df["low"], df["close"]
     tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
     atr = tr.rolling(14, min_periods=14).mean()
-    resistance = high.rolling(lookback, min_periods=lookback).max().shift(2)
-    support = low.rolling(lookback, min_periods=lookback).min().shift(2)
-    broke_up = close.shift(1) > resistance
-    broke_down = close.shift(1) < support
-    bullish = broke_up & (low <= resistance + atr * tolerance_atr) & (close > resistance)
-    bearish = broke_down & (high >= support - atr * tolerance_atr) & (close < support)
-    out = pd.Series(np.select([bullish, bearish], [1, -1], default=0), index=df.index)
+    resistance = high.rolling(lookback).max().shift(1).to_numpy()
+    support = low.rolling(lookback).min().shift(1).to_numpy()
+    highs, lows, closes, volatility = high.to_numpy(), low.to_numpy(), close.to_numpy(), atr.to_numpy()
+    values = np.zeros(len(df), dtype=int)
+    pending = []
+    for i in range(lookback, len(df)):
+        remaining = []
+        for start, level, side in pending:
+            if i - start > retest_bars:
+                continue
+            tolerance = volatility[i] * tolerance_atr
+            if side * (closes[i] - level) <= 0:
+                continue
+            touched = lows[i] <= level + tolerance if side == 1 else highs[i] >= level - tolerance
+            if touched and np.isfinite(tolerance):
+                values[i] = side
+            else:
+                remaining.append((start, level, side))
+        if closes[i] > resistance[i]:
+            remaining.append((i, resistance[i], 1))
+        elif closes[i] < support[i]:
+            remaining.append((i, support[i], -1))
+        pending = remaining
+    out = pd.Series(values, index=df.index)
     out.iloc[:lookback + 14] = 0
     return out
 
