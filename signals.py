@@ -48,6 +48,7 @@ SHOW_STATS = os.getenv("SHOW_STATS", "false").lower() == "true"   # held-out / c
 LINE = "━━━━━━━━━━━━━━━━━━━━"
 SETTLE_SECONDS = int(os.getenv("SETTLE_SECONDS", "10"))
 CANDLE_TIME_IS_OPEN = os.getenv("CANDLE_TIME_IS_OPEN", "true").lower() == "true"
+DOJI_BODY_RATIO = max(0.0, min(1.0, float(os.getenv("DOJI_BODY_RATIO", "0.08"))))
 MAX_FETCH = int(os.getenv("MAX_FETCH", "1000"))
 MAX_HISTORY_DAYS = 30
 CACHE_TTL = 3 * 3600
@@ -1475,7 +1476,7 @@ def list_label(l: dict) -> str:
 
 # ---------- checking (direct + 1 martingale step) ----------
 ACTIVE_RESULTS = ("PENDING", "NO DATA", "MTG_WAIT")
-ICONS = {"WIN": "✅", "WIN1": "✅¹", "LOSS": "❌", "LOSS_TIE": "❌",
+ICONS = {"WIN": "✅", "WIN1": "✅¹", "LOSS": "❌", "LOSS_TIE": "DOJI 💢¹",
          "TIE": "DOJI 💢", "DOJI": "DOJI 💢", "PENDING": "⏳",
          "MTG_WAIT": "⏳¹", "NO DATA": "❓", "AVOID": "⚠️"}
 
@@ -1483,7 +1484,19 @@ ICONS = {"WIN": "✅", "WIN1": "✅¹", "LOSS": "❌", "LOSS_TIE": "❌",
 def _dir_at(df, key):
     if df is None or key not in df.index:
         return None
-    return int(df.loc[key, "dir"])
+    candle = df.loc[key]
+    try:
+        opening, closing = float(candle["open"]), float(candle["close"])
+        high, low = float(candle["high"]), float(candle["low"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(np.isfinite(v) for v in (opening, closing, high, low)) or high < low:
+        return None
+    body = abs(closing - opening)
+    epsilon = max(abs(opening), abs(closing), 1.0) * 1e-12
+    if body <= max(epsilon, (high - low) * DOJI_BODY_RATIO):
+        return 0
+    return 1 if closing > opening else -1
 
 
 def evaluate(s: Signal, df, now: datetime) -> str:
