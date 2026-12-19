@@ -2196,8 +2196,6 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         errors = []
         groups = {}
         for signal in sigs:
-            if signal.strategy == "reversal":
-                continue
             if signal.result not in ("PENDING", "NO DATA") or datetime.fromisoformat(signal.entry) <= signals.now_feed():
                 continue
             groups.setdefault((signal.broker or "quotex", signal.pair), []).append(signal)
@@ -2208,11 +2206,12 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     errors.append(pair)
                     continue
                 for signal in group:
-                    if signal.side != side:
+                    target_side = ("PUT" if side == "CALL" else "CALL") if signal.strategy == "reversal" else side
+                    if signal.side != target_side:
                         old_side = signal.side
-                        signal.side = side
+                        signal.side = target_side
                         entry = signals.feed_to_display(datetime.fromisoformat(signal.entry)).strftime("%H:%M")
-                        changes.append(f"{entry} · {signal.name or pair} · {old_side} → {side}")
+                        changes.append(f"{entry} · {signal.name or pair} · {old_side} → {target_side}")
             except Exception:
                 log.exception("Supertrend refresh failed for %s", pair)
                 errors.append(pair)
