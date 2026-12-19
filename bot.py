@@ -2196,6 +2196,8 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         errors = []
         groups = {}
         for signal in sigs:
+            if signal.strategy == "reversal":
+                continue
             if signal.result not in ("PENDING", "NO DATA") or datetime.fromisoformat(signal.entry) <= signals.now_feed():
                 continue
             groups.setdefault((signal.broker or "quotex", signal.pair), []).append(signal)
