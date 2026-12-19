@@ -24,6 +24,9 @@ import itertools
 import math
 import os
 import sys
+import gzip
+import tempfile
+import threading
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -36,13 +39,15 @@ DATA_DIR = storage.directory_path("BT_DATA_DIR", "bt_data")
 PO_DATA_DIR = storage.directory_path("PO_BT_DATA_DIR", "bt_data_pocket_option")
 DEFAULT_PAYOUT = float(os.getenv("DEFAULT_PAYOUT", "85"))
 MAX_HISTORY_DAYS = 30
+CANDLE_RETENTION_TRADING_DAYS = max(5, int(os.getenv("CANDLE_RETENTION_TRADING_DAYS", "14")))
+_store_lock = threading.RLock()
 
 
 # ======================================================================================
 # Local data store (merge-on-fetch, so history can grow beyond the feed's ~8 days)
 # ======================================================================================
 def _path(pair: str, data_dir: str | None = None) -> str:
-    return os.path.join(data_dir or DATA_DIR, f"{pair}.csv")
+    return os.path.join(data_dir or DATA_DIR, f"{pair}.csv.gz")
 
 
 def import_pocket_option_export(source: str) -> tuple[int, int]:
@@ -80,16 +85,29 @@ def import_pocket_option_export(source: str) -> tuple[int, int]:
 
 
 def load_store(pair: str, data_dir: str | None = None) -> pd.DataFrame | None:
+    with _store_lock:
+        return _load_store(pair, data_dir)
+
+
+def _load_store(pair: str, data_dir: str | None = None) -> pd.DataFrame | None:
     p = _path(pair, data_dir)
-    if not os.path.exists(p):
+    paths = [path for path in (p[:-3], p) if os.path.isfile(path)]
+    if not paths:
         return None
-    df = pd.read_csv(p, index_col="time", parse_dates=True)
+    frames = [pd.read_csv(path, index_col="time", parse_dates=True) for path in paths]
+    df = pd.concat(frames)
+    df = df[~df.index.duplicated(keep="last")].sort_index()
     df["dir"] = df["dir"].astype(int)
     return df
 
 
 def save_store(pair: str, df: pd.DataFrame, data_dir: str | None = None) -> int:
-    """Merge candles and retain only the newest 30 days in either broker store."""
+    """Merge candles, retain recent trading dates and write verified gzip CSV."""
+    with _store_lock:
+        return _save_compressed_store(pair, df, data_dir)
+
+
+def _save_compressed_store(pair: str, df: pd.DataFrame, data_dir: str | None = None) -> int:
     target_dir = data_dir or DATA_DIR
     os.makedirs(target_dir, exist_ok=True)
     cols = [c for c in ("open", "high", "low", "close", "dir", "payout") if c in df.columns]
@@ -100,44 +118,84 @@ def save_store(pair: str, df: pd.DataFrame, data_dir: str | None = None) -> int:
     merged = pd.concat([old, new]) if old is not None else new
     merged = merged[~merged.index.duplicated(keep="last")].sort_index()
     if not merged.empty:
-        cutoff = merged.index.max() - pd.Timedelta(days=30)
-        merged = merged.loc[merged.index >= cutoff]
-    merged.to_csv(_path(pair, target_dir), index_label="time")
+        dates = merged.index.normalize().unique().sort_values()
+        offset = 6 if os.path.abspath(target_dir) == os.path.abspath(PO_DATA_DIR) else feed.FEED_UTC_OFFSET
+        today = pd.Timestamp.utcnow().tz_localize(None) + pd.Timedelta(hours=offset)
+        keep = CANDLE_RETENTION_TRADING_DAYS + int(dates[-1] >= today.normalize())
+        dates = dates[-keep:]
+        merged = merged.loc[merged.index.normalize().isin(dates)]
+    destination = _path(pair, target_dir)
+    fd, temporary = tempfile.mkstemp(prefix="candles-", suffix=".tmp", dir=target_dir)
+    os.close(fd)
+    try:
+        merged.to_csv(temporary, index_label="time", compression={"method": "gzip", "compresslevel": 6})
+        restored = pd.read_csv(temporary, index_col="time", parse_dates=True, compression="gzip")
+        pd.testing.assert_frame_equal(merged, restored, check_dtype=False, check_freq=False, check_names=False,
+                                      check_exact=False, rtol=1e-10, atol=1e-12)
+        os.replace(temporary, destination)
+        legacy = destination[:-3]
+        if os.path.isfile(legacy):
+            os.remove(legacy)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
     return len(merged)
 
 
 def local_pairs() -> list[str]:
     if not os.path.isdir(DATA_DIR):
         return []
-    return sorted(f[:-4] for f in os.listdir(DATA_DIR) if f.endswith(".csv"))
+    return sorted({f[:-7] if f.endswith(".csv.gz") else f[:-4]
+                   for f in os.listdir(DATA_DIR) if f.endswith((".csv", ".csv.gz"))})
+
+
+def migrate_candle_store(data_dir: str) -> dict:
+    """Compress legacy CSVs individually, preserving originals on failure."""
+    result = {"migrated": 0, "failed": 0}
+    if not os.path.isdir(data_dir):
+        return result
+    for name in os.listdir(data_dir):
+        if not name.endswith(".csv"):
+            continue
+        try:
+            with _store_lock:
+                pair = name[:-4]
+                frame = load_store(pair, data_dir)
+                if frame is not None:
+                    save_store(pair, frame, data_dir)
+                    result["migrated"] += 1
+        except Exception as exc:
+            result["failed"] += 1
+            print(f"Candle migration failed for {name}: {exc}")
+    return result
 
 
 def store_summary(data_dir: str) -> dict:
-    """Count stored candles and find the newest stored timestamp from pair CSV files."""
+    """Count candles in compressed and legacy stores without double counting pairs."""
     if not os.path.isdir(data_dir):
         return {"pairs": 0, "candles": 0, "latest": None}
     pairs = candles = 0
     latest = None
-    for name in os.listdir(data_dir):
-        if not name.endswith(".csv"):
-            continue
-        path = os.path.join(data_dir, name)
+    names = os.listdir(data_dir)
+    pairs_to_read = {name[:-7] if name.endswith(".csv.gz") else name[:-4]
+                     for name in names if name.endswith((".csv", ".csv.gz"))}
+    for pair in pairs_to_read:
+        path = _path(pair, data_dir)
+        if not os.path.isfile(path):
+            path = path[:-3]
         if not os.path.isfile(path):
             continue
         pairs += 1
-        newlines, last = 0, b""
-        with open(path, "rb") as file:
-            while chunk := file.read(1024 * 1024):
-                newlines += chunk.count(b"\n")
-                last = chunk[-1:]
-            size = file.tell()
-            file.seek(max(0, size - 4096))
-            tail = file.read().splitlines()
-        line_count = newlines + int(bool(last) and last != b"\n")
-        row_count = max(0, line_count - 1)  # exclude the CSV header
+        row_count, last_line = 0, b""
+        opener = gzip.open if path.endswith(".gz") else open
+        with opener(path, "rb") as file:
+            next(file, None)
+            for line in file:
+                row_count += 1
+                last_line = line
         candles += row_count
-        if row_count and tail:
-            stamp = pd.to_datetime(tail[-1].split(b",", 1)[0].decode("utf-8", "ignore"), errors="coerce")
+        if row_count and last_line:
+            stamp = pd.to_datetime(last_line.split(b",", 1)[0].decode("utf-8", "ignore"), errors="coerce")
             if not pd.isna(stamp) and (latest is None or stamp > latest):
                 latest = stamp
     return {"pairs": pairs, "candles": candles, "latest": latest.isoformat() if latest is not None else None}

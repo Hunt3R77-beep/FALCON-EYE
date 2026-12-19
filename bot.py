@@ -2587,6 +2587,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # ---------- Lifecycle ----------
 async def post_init(app: Application) -> None:
     app.bot_data["session"] = aiohttp.ClientSession()
+    asyncio.create_task(compress_candle_stores(), name="candle-store-compression")
     if app.job_queue:
         if AUTO_RESULTS_GROUP_ID is not None:
             for chat_id, meta in signals.pending_group_results():
@@ -2608,6 +2609,12 @@ async def post_init(app: Application) -> None:
         schedule_result(app, sid, idx)
     for sess in live.active_sessions():
         await finish_check(app.bot, sess["id"])
+
+
+async def compress_candle_stores() -> None:
+    for directory in (backtest.DATA_DIR, backtest.PO_DATA_DIR):
+        result = await asyncio.to_thread(backtest.migrate_candle_store, directory)
+        log.info("Candle compression %s: %s migrated, %s failed", directory, result["migrated"], result["failed"])
 
 
 async def warm_market_caches(session) -> None:
