@@ -1831,18 +1831,19 @@ async def edit_summary(q, chat_id: int, session) -> None:
         await q.answer(f"Check failed: {e}"[:190], show_alert=True)
         return
     extra = await pnl_update(user_id, meta["id"], meta, sigs, session)
-    extra.extend(supertrend_change_lines(meta))
     await maybe_send_future_session_report(q.get_bot(), chat_id, meta, sigs, session)
     text = signals.format_summary(meta, sigs, extra)[:4090]
     visible_text = html.unescape(re.sub(r"</?pre>", "", text))
     if visible_text.strip() == (msg.text or "").strip():
         await q.answer("No new results yet")        # identical text: Telegram would reject the edit anyway
+        await send_supertrend_changes(msg, meta)
         return
     try:
         await msg.edit_text(text, reply_markup=summary_markup(chat_id), parse_mode="HTML")
     except Exception as e:                           # e.g. "message is not modified"
         log.info("summary edit skipped: %s", e)
     await q.answer()
+    await send_supertrend_changes(msg, meta)
 
 
 async def run_checker(message, chat_id: int, session) -> None:
@@ -1881,7 +1882,8 @@ async def run_checker_for_broker(message, chat_id: int, session, broker: str) ->
     await maybe_send_future_session_report(message.get_bot(), chat_id, meta, sigs, session)
     label = "POCKET OPTION" if broker == "pocket_option" else "QUOTEX"
     availability = await checker_pair_availability(session, sigs, broker)
-    await send_summary(message, chat_id, signals.format_summary(meta, sigs, [f"BROKER: {label}", *availability, *extra, *supertrend_change_lines(meta)]))
+    await send_summary(message, chat_id, signals.format_summary(meta, sigs, [f"BROKER: {label}", *availability, *extra]))
+    await send_supertrend_changes(message, meta)
 
 
 async def checker_pair_availability(session, sigs, broker):
@@ -1976,6 +1978,13 @@ supertrend_scan_limit = asyncio.Semaphore(feed.MAX_PARALLEL)
 def supertrend_change_lines(meta):
     changes = (meta or {}).get("supertrend_changes", [])
     return ["SUPERTREND DIRECTION CHANGES", *changes[-10:]] if changes else []
+
+
+async def send_supertrend_changes(message, meta):
+    lines = supertrend_change_lines(meta)
+    if lines:
+        for part in signals.chunks("\n".join(lines)):
+            await message.reply_text(part)
 
 
 async def future_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

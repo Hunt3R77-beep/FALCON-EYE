@@ -885,6 +885,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
             start = now_feed().replace(second=0, microsecond=0) + timedelta(minutes=1)
         n_slots = minutes or hours * 60
     slots = [start + timedelta(minutes=i) for i in range(max(n_slots, 1))]
+    pulse_slots = [ts for ts in slots if (ts.hour * 60 + ts.minute) % 3 == 0]
     cands, used = [], 0
     tod_scores = {rate: [0, 0] for rate in TOD_RATES}
     trend_scores = {strategy: {rate: [0, 0] for rate in TOD_RATES} for strategy in TREND_STRATEGIES}
@@ -924,7 +925,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                 used += 1
                 cands.extend(Signal(pr, ts.isoformat(), live_side, payout=payouts[pr], name=names[pr],
                                     broker=broker, strategy="pulse", model_score=100, ta_votes=1)
-                             for ts in slots)
+                                    for ts in pulse_slots)
             else:
                 nohist += 1
             if progress:
@@ -939,7 +940,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                 used += 1
                 cands.extend(Signal(pr, ts.isoformat(), live_side, payout=payouts[pr], name=names[pr],
                                     broker=broker, strategy="pulse", model_score=100, ta_votes=1)
-                             for ts in slots)
+                             for ts in pulse_slots)
         else:
             nd = history_days(df)
             day_counts.append(nd)
@@ -952,7 +953,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
             for strategy in strategies:
                 if strategy == "pulse":
                     if live_side:
-                        for ts in slots:
+                        for ts in pulse_slots:
                             slot_votes.setdefault(ts.hour * 60 + ts.minute, {}).setdefault(live_side, {})[strategy] = (1.0, 1.0, 3)
                     continue
                 if strategy in ("breakout", "pullback"):
