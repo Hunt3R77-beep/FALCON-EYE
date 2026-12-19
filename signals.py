@@ -1125,21 +1125,6 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
         for strategy, counts in strat_diag.items():
             lines.append(f"{strategy.upper()}: {counts['raw']} / {counts['slots']} / {counts['votes']}")
     lines.append(LINE)
-    if "time" in strategies:
-        lines.append("TOD walk-forward · 5–14 prior trading days + Supertrend:")
-        for rate in TOD_RATES:
-            wins, total = tod_scores[rate]
-            if total:
-                lines.append(f"{rate:.0%} · {wins}/{total} wins ({wins / total:.1%})")
-        if not any(total for _, total in tod_scores.values()):
-            lines.append("No completed matching backtest entries available.")
-    for strategy in TREND_STRATEGIES:
-        if strategy not in strategies:
-            continue
-        lines.append(f"{strategy.upper()} walk-forward · 5–14 prior trading days + Supertrend:")
-        for rate, (wins, total) in trend_scores[strategy].items():
-            if total:
-                lines.append(f"{rate:.0%} · {wins}/{total} wins ({wins / total:.1%})")
     stat_lines = [f"📊 {used} pairs · {len(cands)} pattern candidates before spacing"]
     lines += ["⚠️ PLACE TRADE AT EXACT 00 SECONDS!", f"🕊 {BOT_NAME}"]
     meta = {"window": [display_start.isoformat(), display_end.isoformat()],
