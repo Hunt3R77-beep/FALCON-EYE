@@ -1164,20 +1164,12 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
               f"🎯 FILTER SCAN: {('Time/Trend 78–90% · ' if any(s in strategies for s in ('time', *TREND_STRATEGIES)) else '')}{', '.join(f'{x:.0%}' for x in rates) if any(s not in ('time', 'pulse', *TREND_STRATEGIES) for s in strategies) else ''}{'Pulse: current Supertrend' if 'pulse' in strategies else ''}",
              f"🔎 PAIR COVERAGE: {sum(not m['symbol'].endswith('_otc') for m in ranked)} REAL · "
              f"{sum(m['symbol'].endswith('_otc') for m in ranked)} OTC", LINE,
-             "<pre>" + html.escape(f"{'PAIR':<13} {'PAY%':>4} {'MOD':<4} {'F':>2} {'AG':>4} {'TIME':>5} {'SIDE':<4} {'RES':<3}"),
              ]
-    lines += ["F = pattern filter · AG = agreeing model families / 7 · codes: TOD, TRND, TRREV, PBACK, BRKRT, PULSE.",
-              "Agreement is a ranking signal, not a tested win rate or profitability claim."]
     for sg in chosen:
         t = feed_to_display(datetime.fromisoformat(sg.entry)).strftime("%H:%M")
-        label = (sg.name or sg.pair).upper().replace(" (OTC)", " OTC")[:13]
+        label = (sg.name or sg.pair).upper().replace(" (OTC)", " OTC")
         model = {"time": "TOD", "trend": "TRND", "reversal": "TRREV", "pullback": "PBACK", "breakout": "BRKRT", "pulse": "PULSE"}.get(sg.strategy, sg.strategy[:5].upper())
-        agreement = f"{sg.ta_votes}/3"
-        result = ICONS[sg.result]
-        row = f"{label:<13} {sg.payout:>3.0f}% {model:<4} {sg.filter_rate * 100:>2.0f} {agreement:>4} {t:>5} {sg.side:<4} {result:<3}"
-        lines.append(html.escape(row))
-    if chosen:
-        lines.append("</pre>")
+        lines.append(html.escape(f"{t} {label} {sg.side} · {model}"))
     if not chosen:
         lines += ["No entries matched the configured historical pattern filters in this window.",
                   f"Scanned {', '.join(f'{x:.0%}' for x in rates)} pattern filters; no model direction matched the future slots."]
@@ -1729,6 +1721,8 @@ def _parse_strategy(text: str) -> str:
 
 
 LIVE_WRAP_HOURS = int(os.getenv("LIVE_WRAP_HOURS", "6"))
+ROW_MODELS = {"TOD": "time", "TRND": "trend", "TRREV": "reversal", "PBACK": "pullback",
+              "BRKRT": "breakout", "PULSE": "pulse"}
 
 
 def parse_pasted(text: str, known: dict, payouts: dict, limit: int = 100, live: bool = False,
@@ -1764,9 +1758,13 @@ def parse_pasted(text: str, known: dict, payouts: dict, limit: int = 100, live: 
                 entry += timedelta(days=1)
         elif entry - now_d > timedelta(hours=12):
             entry -= timedelta(days=1)
+        row_model = next((model for code, model in ROW_MODELS.items()
+                          if re.search(rf"\b{code}\b", line, re.I)), None)
+        row_payout = re.search(r"\b(\d{1,3}(?:\.\d+)?)\s*%", line)
+        payout = float(row_payout.group(1)) if row_payout else payouts.get(sym, DEFAULT_PAYOUT)
         out.append(Signal(sym, display_to_feed(entry).isoformat(), "CALL" if is_call else "PUT",
-                          payout=payouts.get(sym, DEFAULT_PAYOUT), name=_mk_cache.get(broker, {}).get("names", {}).get(sym, ""),
-                          broker=broker, strategy=strategy))
+                          payout=payout, name=_mk_cache.get(broker, {}).get("names", {}).get(sym, ""),
+                          broker=broker, strategy=row_model or strategy))
         if len(out) >= limit:
             break
     return out

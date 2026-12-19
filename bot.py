@@ -2563,8 +2563,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if chat_id in live_wait:
         acct = accounts.get(update.effective_user.id)
-        known, payouts = await signals.known_symbols(session, "quotex")
-        sigs = signals.parse_pasted(text_in, known, payouts, live=True, broker="quotex")
+        live_broker = "pocket_option" if re.search(r"BROKER\s*:\s*POCKET\s*OPTION", text_in, re.I) else "quotex"
+        known, payouts = await signals.known_symbols(session, live_broker)
+        sigs = signals.parse_pasted(text_in, known, payouts, live=True, broker=live_broker)
         if not sigs:
             await update.message.reply_text("I couldn't find signals in that. One per line, e.g.\n22:30 TON/USD OTC PUT")
             return
