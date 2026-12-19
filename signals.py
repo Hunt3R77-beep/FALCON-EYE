@@ -233,6 +233,13 @@ async def live_pulse_direction(session, pair: str, broker: str, include_forming:
     return pulse_direction(feed.parse_candles(payload, broker), broker, include_forming)
 
 
+def supertrend_target(side: str | None, strategy: str, broker: str) -> str | None:
+    if side is None:
+        return None
+    reverse = strategy == "reversal" or (strategy == "pulse" and broker == "quotex")
+    return ("PUT" if side == "CALL" else "CALL") if reverse else side
+
+
 def confirmed_setup(df: pd.DataFrame, live: pd.DataFrame, broker: str, min_rate: float,
                     strategy: str, payout: float):
     """Score confirmed pullbacks or retests across the last 14 trading dates."""
@@ -920,10 +927,11 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     tasks = [asyncio.create_task(_load(pr)) for pr in pairs]
     for i, fut in enumerate(asyncio.as_completed(tasks), 1):
         pr, df, live_side, breakout_frame = await fut
+        pulse_side = supertrend_target(live_side, "pulse", broker)
         if strategies == ("pulse",):
-            if live_side:
+            if pulse_side:
                 used += 1
-                cands.extend(Signal(pr, ts.isoformat(), live_side, payout=payouts[pr], name=names[pr],
+                cands.extend(Signal(pr, ts.isoformat(), pulse_side, payout=payouts[pr], name=names[pr],
                                     broker=broker, strategy="pulse", model_score=100, ta_votes=1)
                                     for ts in pulse_slots)
             else:
@@ -936,9 +944,9 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
             continue
         if isinstance(df, Exception) or df is None:
             nohist += 1
-            if "pulse" in strategies and live_side:
+            if "pulse" in strategies and pulse_side:
                 used += 1
-                cands.extend(Signal(pr, ts.isoformat(), live_side, payout=payouts[pr], name=names[pr],
+                cands.extend(Signal(pr, ts.isoformat(), pulse_side, payout=payouts[pr], name=names[pr],
                                     broker=broker, strategy="pulse", model_score=100, ta_votes=1)
                              for ts in pulse_slots)
         else:
@@ -952,9 +960,9 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
             slot_votes: dict[int, dict[str, dict[str, tuple[float, float, int]]]] = {}
             for strategy in strategies:
                 if strategy == "pulse":
-                    if live_side:
+                    if pulse_side:
                         for ts in pulse_slots:
-                            slot_votes.setdefault(ts.hour * 60 + ts.minute, {}).setdefault(live_side, {})[strategy] = (1.0, 1.0, 3)
+                            slot_votes.setdefault(ts.hour * 60 + ts.minute, {}).setdefault(pulse_side, {})[strategy] = (1.0, 1.0, 3)
                     continue
                 if strategy in ("breakout", "pullback"):
                     setup = await asyncio.to_thread(confirmed_setup, df, breakout_frame, broker, min(rates), strategy, payouts[pr])
@@ -998,7 +1006,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                         consistency = float((observations == wanted).mean())
                         signal_side = side
                         if strategy == "pulse":
-                            signal_side = live_side
+                            signal_side = pulse_side
                         if strategy == "reversal":
                             signal_side = "PUT" if side == "CALL" else "CALL"
                         votes = slot_votes.setdefault(minute, {}).setdefault(signal_side, {})

@@ -1097,7 +1097,9 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if str(it.get("strategy", "")).lower() == "pulse":
         try:
             pulse_session = context.application.bot_data["session"]
-            refreshed_side = await signals.live_pulse_direction(pulse_session, it["pair"], it.get("broker", "quotex"))
+            pulse_broker = it.get("broker", "quotex")
+            raw_side = await signals.live_pulse_direction(pulse_session, it["pair"], pulse_broker, include_forming=True)
+            refreshed_side = signals.supertrend_target(raw_side, "pulse", pulse_broker)
             if refreshed_side and refreshed_side != it["side"].upper():
                 it["side"] = refreshed_side
                 db = live._load()
@@ -1934,7 +1936,7 @@ async def sync_list_supertrend(session, chat_id, meta, sigs, cache=None):
         side = sides.get((signal.broker or "quotex", signal.pair))
         if not side:
             continue
-        target = ("PUT" if side == "CALL" else "CALL") if signal.strategy == "reversal" else side
+        target = signals.supertrend_target(side, signal.strategy, signal.broker or "quotex")
         if signal.side != target:
             entry = signals.feed_to_display(datetime.fromisoformat(signal.entry)).strftime("%H:%M")
             stamp = signals.feed_to_display(signals.now_feed()).strftime("%m-%d %H:%M")
