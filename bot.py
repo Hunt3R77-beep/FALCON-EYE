@@ -1695,8 +1695,13 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
             owner_name = accounts.get(owner_id).get("name") or str(owner_id)
             list_meta = dict(meta or {}, text=text, origin="bot_generated", owner_id=owner_id,
                              owner_name=owner_name, list_uid=f"future-{chat_id}-{uuid.uuid4().hex}")
-            signals.save_list(chat_id, sigs, list_meta)
+            if AUTO_RESULTS_GROUP_ID is not None:
+                list_meta["auto_results_pending"] = True
+            saved_id = signals.save_list(chat_id, sigs, list_meta)
             if AUTO_RESULTS_GROUP_ID is not None and application is not None:
+                if application.job_queue:
+                    saved_meta, _ = signals.load_saved_list(chat_id, saved_id)
+                    schedule_auto_results(application, chat_id, saved_meta or list_meta)
                 group_post_text = (f"📥 <b>NEW FUTURE SIGNAL LIST</b>\n"
                                    f"👤 {html.escape(str(owner_name))} · ID <code>{owner_id}</code>\n\n" + text)
                 try:
@@ -1704,8 +1709,6 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
                         await application.bot.send_message(AUTO_RESULTS_GROUP_ID, part, parse_mode="HTML")
                 except Exception:
                     log.exception("Generated signal group post failed for %s", list_meta["list_uid"])
-                if application.job_queue:
-                    schedule_auto_results(application, chat_id, list_meta)
     except Exception as e:
         log.exception("future failed")
         await status.edit_text(f"Couldn't build the list: {e}")
@@ -1729,13 +1732,15 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
 
 def schedule_auto_results(application, chat_id: int, meta: dict, attempt: int = 0,
                            delay: float | None = None) -> None:
-    """Post a generated list's checked results two minutes after its time window ends."""
+    """Check each list as entries settle, then publish its completed results."""
     if AUTO_RESULTS_GROUP_ID is None or not application.job_queue:
         return
     if delay is None:
         try:
-            window_end = datetime.fromisoformat(meta["window"][1])
-            delay = max(1.0, (window_end - signals.now_feed()).total_seconds() + 120)
+            entries = [datetime.fromisoformat(item["entry"]) for item in meta.get("signals", [])]
+            if not entries:
+                return
+            delay = max(1.0, (min(entries) - signals.now_feed()).total_seconds() + 120 + signals.SETTLE_SECONDS)
         except (KeyError, IndexError, TypeError, ValueError):
             log.warning("Couldn't schedule group results for list %s: invalid time window", meta.get("list_uid"))
             return
@@ -1763,7 +1768,10 @@ async def auto_results_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         log.exception("Automatic result check failed for list %s", list_uid)
     settled = {"WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE", "DOJI"}
     if any(item.result not in settled for item in sigs):
-        schedule_auto_results(context.application, chat_id, meta, attempt + 1, delay=30)
+        future = [datetime.fromisoformat(item.entry) for item in sigs
+                  if item.result not in settled and datetime.fromisoformat(item.entry) > signals.now_feed()]
+        delay = min(300, max(30, (min(future) - signals.now_feed()).total_seconds() + 120)) if future else 30
+        schedule_auto_results(context.application, chat_id, meta, attempt + 1, delay=delay)
         return
     owner_id = meta.get("owner_id", chat_id)
     owner_name = meta.get("owner_name") or accounts.get(owner_id).get("name") or str(owner_id)
@@ -1776,8 +1784,7 @@ async def auto_results_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         signals.update_saved_list(chat_id, list_uid, sigs, auto_results_sent=True)
     except Exception:
         log.exception("Automatic group result post failed for list %s", list_uid)
-        if attempt < 10:
-            schedule_auto_results(context.application, chat_id, meta, attempt + 1, delay=30)
+        schedule_auto_results(context.application, chat_id, meta, attempt + 1, delay=min(300, 30 * (attempt + 1)))
 
 
 async def send_summary(message, chat_id: int, text: str, controls: bool = True) -> None:
@@ -2556,6 +2563,13 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def post_init(app: Application) -> None:
     app.bot_data["session"] = aiohttp.ClientSession()
     if app.job_queue:
+        if AUTO_RESULTS_GROUP_ID is not None:
+            for chat_id, meta in signals.pending_group_results():
+                sigs = [signals.Signal(**item) for item in meta.get("signals", [])]
+                if not sigs:
+                    continue
+                signals.update_saved_list(chat_id, meta["list_uid"], sigs, auto_results_pending=True)
+                schedule_auto_results(app, chat_id, meta)
         app.job_queue.run_daily(update_candle_history, time=datetime.strptime("00:05", "%H:%M").time(),
                                 name="daily-candle-history", job_kwargs={"max_instances": 2})
     # Keep startup responsive: candle history is loaded lazily for requested pairs

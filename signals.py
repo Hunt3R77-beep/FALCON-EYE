@@ -1273,6 +1273,12 @@ def save_list(chat_id: int, sigs: list[Signal], meta: dict | None = None,
     entry["signals"] = [asdict(x) for x in sigs]
     _record_learning(sigs)
     lists = c["lists"] + [entry]
+    # Keep generated lists until their group result has been delivered.
+    def retain_pending(recent):
+        ids = {item["id"] for item in recent}
+        pending = [item for item in lists if item.get("auto_results_pending")
+                   and not item.get("auto_results_sent") and item["id"] not in ids]
+        return pending + recent
     if not activate and c.get("active") is not None:
         # A separate check must not evict the active list just because it is
         # older than the normal saved-list retention window.
@@ -1280,9 +1286,9 @@ def save_list(chat_id: int, sigs: list[Signal], meta: dict | None = None,
         recent = lists[-MAX_SAVED:]
         if active_entry is not None and all(item["id"] != active_entry["id"] for item in recent):
             recent = [active_entry] + recent
-        c["lists"] = recent
+        c["lists"] = retain_pending(recent)
     else:
-        c["lists"] = lists[-MAX_SAVED:]
+        c["lists"] = retain_pending(lists[-MAX_SAVED:])
     if activate or c.get("active") is None:
         c["active"] = nid
     db[str(chat_id)] = c
@@ -1363,6 +1369,16 @@ def mark_session_report_sent(chat_id: int, list_uid: str) -> None:
 
 def list_saved(chat_id: int) -> list[dict]:
     return list(reversed(_chat(_db(), chat_id)["lists"]))      # newest first
+
+
+def pending_group_results():
+    for chat_id, chat in _db().items():
+        if not str(chat_id).lstrip("-").isdigit() or not isinstance(chat, dict):
+            continue
+        for item in chat.get("lists", []):
+            if (item.get("list_uid") and item.get("origin") == "bot_generated"
+                    and not item.get("auto_results_sent")):
+                yield int(chat_id), item
 
 
 def set_active(chat_id: int, list_id: int) -> bool:
