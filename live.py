@@ -79,6 +79,16 @@ def set_status(sid: int, idx: int, status: str) -> None:
     _save(db)
 
 
+def update_item(sid: int, idx: int, **fields) -> None:
+    db = _load()
+    db[str(sid)]["items"][idx].update(fields)
+    _save(db)
+
+
+def is_ignored(it: dict) -> bool:
+    return bool(it.get("ignored", False))
+
+
 def pending_count(sid: int) -> int:
     sess = get(sid)
     return sum(i["status"] == "pending" for i in sess["items"]) if sess else 0
@@ -171,10 +181,12 @@ def parse_header_meta(text: str) -> dict:
 
 
 def tally(sess: dict) -> dict:
-    res = [i.get("result") for i in sess["items"] if i["status"] == "sent" and i.get("result")]
+    settled = [i for i in sess["items"] if i["status"] == "sent" and i.get("result")]
+    avoided = [i for i in settled if is_ignored(i) and i["result"] in ("LOSS", "LOSS_TIE")]
+    res = [i["result"] for i in settled if i not in avoided]
     wins = res.count("WIN") + res.count("WIN1")
     losses = res.count("LOSS") + res.count("LOSS_TIE")
-    return {"done": len(res), "total": sum(i["status"] == "sent" for i in sess["items"]),
+    return {"done": len(settled), "total": sum(i["status"] == "sent" for i in sess["items"]), "avoids": len(avoided),
             "wins": wins, "losses": losses, "direct": res.count("WIN"), "mtg": res.count("WIN1"),
             "ties": res.count("TIE") + res.count("DOJI"), "nodata": res.count("NO DATA"),
             "skipped": sum(i["status"] in ("missed", "failed", "cancelled") for i in sess["items"])}
@@ -217,6 +229,8 @@ def format_result(it: dict, sess: dict, mm_lines: list[str] | None = None) -> st
     title = "🏆 FALCON EYE RESULT"
     sub = "💰 MTG WIN · STEP 1" if result == "WIN1" else (
         "🟡 MTG TIE · STEP 1 REFUNDED" if result == "LOSS_TIE" else RESULT_LABEL.get(result, "❓ RESULT UNAVAILABLE"))
+    if is_ignored(it):
+        sub = (sub + " · IGNORE ⚠️") if result in ("WIN", "WIN1") else "⚠️ IGNORE · " + sub
     lines = [title, f"╔════════════════════════════╗", f"║  {icon}  {side}  {action}  ║",
              f"╚════════════════════════════╝", sub, signals.LINE,
              f"ASSET    {it['name'].upper()}", f"SIDE     {side} / {action}",
@@ -225,7 +239,7 @@ def format_result(it: dict, sess: dict, mm_lines: list[str] | None = None) -> st
     if it.get("price_open") is not None or it.get("price_close") is not None:
         lines.append(f"PRICE    {_price(it.get('price_open'))} → {_price(it.get('price_close'))}")
     lines += [f"BROKER   {_broker_name(it)}", f"PAYOUT   {float(it.get('payout') or 0):.0f}%",
-              signals.LINE, f"📊 SESSION  {t['done']} settled · {t['wins']} wins · {t['losses']} losses"]
+              signals.LINE, f"📊 SESSION  {t['done']} settled · {t['wins']} wins · {t['losses']} losses · {t['avoids']} avoid"]
     if mm_lines:
         lines += [signals.LINE, "💰 FALCON MM · NEXT TRADE", *mm_lines]
     lines.append(f"🕊 {signals.BOT_NAME}")
@@ -240,6 +254,8 @@ def format_report(sess: dict) -> str:
         f"{signals.feed_to_display(ents[-1] + timedelta(minutes=1)).strftime('%H:%M')}")
     settled = t["wins"] + t["losses"]
     head = f"Total: {t['total']} | Wins: {t['wins']} | Losses: {t['losses']}"
+    if t["avoids"]:
+        head += f" | Avoid: {t['avoids']}"
     if t["ties"]:
         head += f" | Dojis: {t['ties']}"
     if t["nodata"]:
@@ -260,7 +276,9 @@ def format_report(sess: dict) -> str:
         if i["status"] != "sent":
             continue
         tm = signals.feed_to_display(datetime.fromisoformat(i["entry"])).strftime("%H:%M")
-        lines.append(f"❐ M1 {i['name'].upper()} - {tm} - {i['side']}  {icons.get(i.get('result') or 'NO DATA', '❓')}")
+        result = i.get("result") or "NO DATA"
+        icon = "⚠️ AVOID" if is_ignored(i) and result in ("LOSS", "LOSS_TIE") else icons.get(result, "❓")
+        lines.append(f"❐ M1 {i['name'].upper()} - {tm} - {i['side']}  {icon}")
     lines += [signals.LINE, f"🕊 {signals.BOT_NAME}"]
     return "\n".join(lines)
 
@@ -270,6 +288,11 @@ def format_message(it: dict, sess: dict | None = None) -> str:
     meta = (sess or {}).get("meta") or {}
     entry = signals.feed_to_display(datetime.fromisoformat(it["entry"]))
     icon, action, side = _side_details(it["side"])
+    if is_ignored(it):
+        return "\n".join(["⚠️ IGNORE SIGNAL", signals.LINE, f"ASSET    {it['name'].upper()}",
+                          f"PAYOUT   {float(it.get('payout') or 0):.0f}%",
+                          f"ENTRY    {entry.strftime('%I:%M %p')} ({signals.tz_label()})",
+                          f"BROKER   {_broker_name(it)}", "Payout below 80%", signals.LINE, f"🕊 {signals.BOT_NAME}"])
     lines = ["👑 FALCON EYE SIGNAL", f"╔════════════════════════════╗",
              f"║  {icon}  {side}  {action}  ║", f"╚════════════════════════════╝",
              "📥 ENTER ON NEXT CANDLE · 1-STEP MTG", signals.LINE,

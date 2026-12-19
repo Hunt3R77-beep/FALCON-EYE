@@ -1055,6 +1055,8 @@ async def sync_live_pnl(sid: int, session) -> list[str]:
             linked = live_results.get((signal.pair, signal.entry, signal.side.upper()))
             if linked and linked.get("result"):
                 signal.result = linked["result"]
+                if linked.get("payout") is not None:
+                    signal.payout = float(linked["payout"])
         signals.update_saved_list(user_id, source_uid, source_signals)
         pnl.sync(user_id, int(source["id"]), source, source_signals)
     else:
@@ -1113,15 +1115,26 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         live.set_status(sid, idx, "missed")          # too late to be useful (e.g. bot was down)
     else:
         try:
+            broker = it.get("broker", "quotex")
+            try:
+                current = await feed.get_all_markets(context.application.bot_data["session"], broker)
+                payout = current.get(it["pair"], {}).get("payout_percent")
+                if payout is not None:
+                    it["payout"] = float(payout)
+            except Exception:
+                log.exception("Live payout refresh failed for %s", it["pair"])
+            ignored = it["pair"].lower().endswith("_otc") and float(it.get("payout") or 0) < 80
+            it["ignored"] = ignored
+            live.update_item(sid, idx, payout=it.get("payout"), ignored=ignored)
             side = it["side"].upper()
             trade_sticker = live.LIVE_STICKERS.get(side.lower())
-            if trade_sticker:
+            if trade_sticker and not ignored:
                 try:
                     await context.bot.send_sticker(sess["channel_id"], trade_sticker)
                 except Exception:
                     log.exception("live direction sticker failed for session %s signal %s", sid, idx)
             caption = live.format_message(it, sess)
-            if (sess.get("meta") or {}).get("message_mode") == "text":
+            if ignored or (sess.get("meta") or {}).get("message_mode") == "text":
                 await context.bot.send_message(sess["channel_id"], caption)
             else:
                 try:
@@ -1154,7 +1167,7 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     sess, it = live.get(sid), live.item(sid, idx)
     if not sess or not it or it["status"] != "sent" or it.get("result"):
         return                                       # not posted (or cancelled), or already has a result
-    sg = signals.Signal(it["pair"], it["entry"], it["side"], name=it["name"])
+    sg = signals.Signal(it["pair"], it["entry"], it["side"], name=it["name"], payout=float(it.get("payout") or signals.DEFAULT_PAYOUT))
     sg.broker = it.get("broker", "quotex")
     try:
         await signals.check_signals(context.application.bot_data["session"], [sg])
@@ -1164,7 +1177,7 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         code = "NO DATA"
     if code in ("PENDING", "MTG_WAIT", "NO DATA"):
         if attempt < live.RESULT_RETRIES:            # feed still catching up, or MTG candle not closed yet
-            if code == "MTG_WAIT" and not it.get("mtg_posted"):
+            if code == "MTG_WAIT" and not it.get("mtg_posted") and not live.is_ignored(it):
                 side = it["side"].lower()
                 mtg_sticker = live.LIVE_STICKERS.get(f"{side}_mtg")
                 try:
@@ -1222,7 +1235,8 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             "WIN": "direct_win", "WIN1": "mtg_win", "TIE": "tie",
             "DOJI": "tie", "LOSS_TIE": "tie", "LOSS": "lose",
         }.get(code)
-        result_sticker = live.LIVE_STICKERS.get(result_sticker_key or "")
+        result_sticker = (None if live.is_ignored(it) and code not in ("WIN", "WIN1")
+                          else live.LIVE_STICKERS.get(result_sticker_key or ""))
         if result_sticker:
             try:
                 await context.bot.send_sticker(sess["channel_id"], result_sticker)
@@ -1230,7 +1244,7 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 log.exception("live result sticker failed for session %s signal %s", sid, idx)
         result_item = live.item(sid, idx)
         caption = live.format_result(result_item, sess, mm_lines)
-        if ((sess.get("meta") or {}).get("message_mode") != "text" and result_candles is not None
+        if (not live.is_ignored(it) and (sess.get("meta") or {}).get("message_mode") != "text" and result_candles is not None
                 and not result_candles[["open", "close"]].dropna().empty):
             try:
                 photo = await asyncio.to_thread(chart.render_signal_chart, result_candles, result_item, sess, True)
