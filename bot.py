@@ -297,6 +297,7 @@ def summary_markup(chat_id: int) -> InlineKeyboardMarkup:
     n = len(signals.list_saved(chat_id))
     return InlineKeyboardMarkup([
         [btn("Refresh Results", "refresh", "primary")],
+        [btn("Scan Current Supertrend", "checker:supertrend", "primary")],
         [btn(f"All Saved Lists ({n})", "saved", "primary")],
         [btn("💰 PNL Info", "pnl:list", "success")],
         [btn("New List", "future", "success"), btn("Back to Home", "home", "danger")],
@@ -2188,42 +2189,40 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await run_checker(q.message, chat_id, session)
     elif data == "checker:supertrend":
         meta, sigs = signals.load_active(chat_id)
-        if not sigs:
-            await q.answer("No active signal list.", show_alert=True)
+        if not sigs or not meta or meta.get("origin") != "bot_generated":
+            await q.answer("Open a generated signal list first.", show_alert=True)
             return
-        import backtest
-        updated = 0
+        changes = []
         errors = []
         groups = {}
         for signal in sigs:
-            if signal.result in ("WIN", "WIN1", "LOSS", "LOSS_TIE", "TIE", "DOJI"):
+            if signal.result not in ("PENDING", "NO DATA") or datetime.fromisoformat(signal.entry) <= signals.now_feed():
                 continue
             groups.setdefault((signal.broker or "quotex", signal.pair), []).append(signal)
         for (broker, pair), group in groups.items():
             try:
-                payload = await feed.api_get(session, "/candles", broker=broker, pair=pair, count=100)
-                frame = feed.parse_candles(payload, broker)
-                if frame is None or frame.empty:
+                side = await signals.live_pulse_direction(session, pair, broker)
+                if side is None:
                     errors.append(pair)
                     continue
-                trend = int(backtest.sig_supertrend(frame).iloc[-1])
-                if trend == 0:
-                    errors.append(pair)
-                    continue
-                side = "CALL" if trend > 0 else "PUT"
                 for signal in group:
                     if signal.side != side:
+                        old_side = signal.side
                         signal.side = side
-                        updated += 1
+                        entry = signals.feed_to_display(datetime.fromisoformat(signal.entry)).strftime("%H:%M")
+                        changes.append(f"{entry} · {signal.name or pair} · {old_side} → {side}")
             except Exception:
                 log.exception("Supertrend refresh failed for %s", pair)
                 errors.append(pair)
-        signals.update_active(chat_id, sigs)
-        note = f"Supertrend refreshed · {updated} pending direction(s) changed."
+        signals.update_saved_list_by_id(chat_id, meta["id"], sigs)
+        note = f"Supertrend refreshed · {len(changes)} pending direction(s) changed."
+        details = [note, *changes]
         if errors:
-            note += " Data unavailable for: " + ", ".join(dict.fromkeys(errors))
+            details.append("Data unavailable for: " + ", ".join(dict.fromkeys(errors)))
         await q.answer(note[:190], show_alert=True)
-        await show(q, signals.format_summary(meta, sigs, [note]), summary_markup(chat_id), parse_mode="HTML")
+        await show(q, signals.format_summary(meta, sigs), summary_markup(chat_id), parse_mode="HTML")
+        for part in signals.chunks("\n".join(details)):
+            await q.message.reply_text(part)
     elif data.startswith("checker:removenonwins"):
         if user.id not in accounts.ADMIN_IDS:
             await q.answer("This action is available for admin manual lists only.", show_alert=True)
@@ -2653,7 +2652,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(time|trend|reversal|pullback|breakout|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(time|trend|reversal|pullback|breakout|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
