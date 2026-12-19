@@ -212,7 +212,8 @@ def find_patterns(df: pd.DataFrame | None, min_rate: float = MIN_RATE):
     return detail, oos
 
 
-def pulse_direction(frame: pd.DataFrame | None, broker: str = "quotex", include_forming: bool = False) -> str | None:
+def pulse_direction(frame: pd.DataFrame | None, broker: str = "quotex", include_forming: bool = False,
+                    confirm_three: bool = False) -> str | None:
     """Read Supertrend with optional use of the current forming candle."""
     import backtest
     if frame is None or frame.empty:
@@ -224,13 +225,23 @@ def pulse_direction(frame: pd.DataFrame | None, broker: str = "quotex", include_
     if len(closed) < 40:
         return None
     recent = backtest.sig_supertrend(closed, period=10, multiplier=3).tail(10)
+    if confirm_three:
+        last = recent.tail(3)
+        if len(last) < 3 or last.nunique() != 1 or int(last.iloc[-1]) == 0:
+            return None
+        if not closed.index[-3:].to_series().diff().dropna().dt.total_seconds().eq(60).all():
+            return None
+        last_end = closed.index[-1] + (timedelta(minutes=1) if CANDLE_TIME_IS_OPEN else timedelta(0))
+        if (cutoff - last_end).total_seconds() > 120:
+            return None
     direction = int(recent.iloc[-1])
     return "CALL" if direction > 0 else "PUT" if direction < 0 else None
 
 
-async def live_pulse_direction(session, pair: str, broker: str, include_forming: bool = False) -> str | None:
+async def live_pulse_direction(session, pair: str, broker: str, include_forming: bool = False,
+                               confirm_three: bool = False) -> str | None:
     payload = await feed.api_get(session, "/candles", broker=broker, pair=pair, count=100)
-    return pulse_direction(feed.parse_candles(payload, broker), broker, include_forming)
+    return pulse_direction(feed.parse_candles(payload, broker), broker, include_forming, confirm_three)
 
 
 def confirmed_setup(df: pd.DataFrame, live: pd.DataFrame, broker: str, min_rate: float,
@@ -818,7 +829,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                           min_conf: float | None = None, minutes: int | None = None, window=None,
                           min_payout: float | None = None, broker: str = "quotex",
                           strategy_mode: str = "auto", list_limit: int | None = None,
-                          history_days_limit: int | None = None):
+                          history_days_limit: int | None = None, pulse_manual: bool | None = None):
     """pairs=None -> Auto (all eligible pairs, up to AUTO_MAX_PAIRS); otherwise only those pairs.
     Window: explicit (start, end) in FEED tz, else the next `minutes` (or `hours`) minutes."""
     hours = hours or FUTURE_HOURS
@@ -837,7 +848,8 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
         strategies = (strategy_mode,)
     else:
         raise ValueError(f"Unknown strategy mode: {strategy_mode}")
-    pulse_confidence_floor = 0.80
+    if pulse_manual is None:
+        pulse_manual = pairs is not None
     rates = ((min_conf / 100,) if min_conf is not None
              else PATTERN_FILTER_RATES or (MIN_RATE,))
     open_m = await feed.get_open_markets(session, broker)
@@ -864,6 +876,8 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
         ranked = ranked[:max_pairs]
     if strategies == ("pulse",):
         ranked = sorted(ranked, key=lambda item: (-_payout(item), item["symbol"]))
+        if not pulse_manual:
+            ranked = ranked[:1]
         pulse_pairs = [item["symbol"] for item in ranked]
     else:
         pulse_pairs = []
@@ -892,7 +906,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
 
     async def _load(pr):
         try:
-            frame = await load_history(session, pr, history_days_limit, broker)
+            frame = None if strategies == ("pulse",) else await load_history(session, pr, history_days_limit, broker)
             if frame is not None and not frame.empty:
                 cutoff = frame.index.max() - pd.Timedelta(days=history_days_limit)
                 frame = frame.loc[frame.index >= cutoff]
@@ -906,7 +920,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                     log.exception("Live breakout candles unavailable for %s", pr)
             if any(s in strategies for s in ("pulse", "time", *TREND_STRATEGIES)):
                 try:
-                    live_side = await live_pulse_direction(session, pr, broker)
+                    live_side = await live_pulse_direction(session, pr, broker, confirm_three=True)
                 except Exception:
                     log.exception("Live Pulse direction unavailable for %s", pr)
             return pr, frame, live_side, breakout_frame
@@ -916,8 +930,27 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     tasks = [asyncio.create_task(_load(pr)) for pr in pairs]
     for i, fut in enumerate(asyncio.as_completed(tasks), 1):
         pr, df, live_side, breakout_frame = await fut
+        if strategies == ("pulse",):
+            if live_side:
+                used += 1
+                cands.extend(Signal(pr, ts.isoformat(), live_side, payout=payouts[pr], name=names[pr],
+                                    broker=broker, strategy="pulse", model_score=100, ta_votes=1)
+                             for ts in slots)
+            else:
+                nohist += 1
+            if progress:
+                try:
+                    await progress(i, len(pairs), pr, len(cands))
+                except Exception:
+                    pass
+            continue
         if isinstance(df, Exception) or df is None:
             nohist += 1
+            if "pulse" in strategies and live_side:
+                used += 1
+                cands.extend(Signal(pr, ts.isoformat(), live_side, payout=payouts[pr], name=names[pr],
+                                    broker=broker, strategy="pulse", model_score=100, ta_votes=1)
+                             for ts in slots)
         else:
             nd = history_days(df)
             day_counts.append(nd)
@@ -928,6 +961,11 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
             # consistency; no positive-EV or minimum-OOS-trade gate is applied.
             slot_votes: dict[int, dict[str, dict[str, tuple[float, float, int]]]] = {}
             for strategy in strategies:
+                if strategy == "pulse":
+                    if live_side:
+                        for ts in slots:
+                            slot_votes.setdefault(ts.hour * 60 + ts.minute, {}).setdefault(live_side, {})[strategy] = (1.0, 1.0, 3)
+                    continue
                 if strategy in ("breakout", "pullback"):
                     setup = await asyncio.to_thread(confirmed_setup, df, breakout_frame, broker, min(rates), strategy, payouts[pr])
                     entry = now_feed().replace(second=0, microsecond=0) + timedelta(minutes=1)
@@ -1038,6 +1076,8 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
             except Exception:
                 pass
     if used == 0:
+        if strategies == ("pulse",):
+            return "No eligible Pulse pair has three matching recent closed Supertrend candles.", [], None
         return f"Couldn't load {broker.replace('_', ' ').title()} history for any eligible pair (check /diag and the broker feed status).", [], None
 
     # Rank by model agreement, pattern strength and (when available) prior user
@@ -1053,10 +1093,6 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
         if current is None or candidate_rank > current_rank:
             unique_candidates[key] = candidate
     cands = list(unique_candidates.values())
-    if strategies == ("pulse",):
-        cands = [candidate for candidate in cands
-                 if candidate.model_score >= pulse_confidence_floor * 100
-                 and candidate.filter_rate >= pulse_confidence_floor]
     cands.sort(key=lambda s: (-s.ta_votes, -s.filter_rate, -s.learner_rate,
                               -s.learner_n, -s.model_score, s.entry, s.pair))
     chosen = []
@@ -1127,7 +1163,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
              f"📅 - {w_start.strftime('%Y-%m-%d')}",
              f"⏱ {w_start.strftime('%H:%M')} - {w_end.strftime('%H:%M')} {tz_label()}",
               f"🎯 STRATEGY: {'AUTO (AI) · ALL STRATEGIES' if strategy_mode == 'auto' else ', '.join(x.upper() for x in strategies)}",
-              f"🎯 FILTER SCAN: {('Time/Trend 78–90% · ' if any(s in strategies for s in ('time', *TREND_STRATEGIES)) else '')}{', '.join(f'{x:.0%}' for x in rates) if any(s not in ('time', *TREND_STRATEGIES) for s in strategies) else ''}",
+              f"🎯 FILTER SCAN: {('Time/Trend 78–90% · ' if any(s in strategies for s in ('time', *TREND_STRATEGIES)) else '')}{', '.join(f'{x:.0%}' for x in rates) if any(s not in ('time', 'pulse', *TREND_STRATEGIES) for s in strategies) else ''}{'Pulse: 3 closed candles' if 'pulse' in strategies else ''}",
              f"🔎 PAIR COVERAGE: {sum(not m['symbol'].endswith('_otc') for m in ranked)} REAL · "
              f"{sum(m['symbol'].endswith('_otc') for m in ranked)} OTC", LINE,
              "<pre>" + html.escape(f"{'PAIR':<13} {'PAY%':>4} {'MOD':<4} {'F':>2} {'AG':>4} {'TIME':>5} {'SIDE':<4} {'RES':<3}"),
@@ -1345,12 +1381,13 @@ def load_saved_list(chat_id: int, list_id: int):
     return None, []
 
 
-def update_saved_list_by_id(chat_id: int, list_id: int, sigs: list[Signal]) -> bool:
+def update_saved_list_by_id(chat_id: int, list_id: int, sigs: list[Signal], **fields) -> bool:
     db = _db()
     c = _chat(db, chat_id)
     for item in c["lists"]:
         if item["id"] == list_id:
             item["signals"] = [asdict(x) for x in sigs]
+            item.update(fields)
             _record_learning(sigs)
             db[str(chat_id)] = c
             _write(db)

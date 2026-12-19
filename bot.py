@@ -177,6 +177,7 @@ async def scan(context: ContextTypes.DEFAULT_TYPE) -> None:
     session = context.application.bot_data["session"]
     if accounts.maintenance_mode():
         return
+    await scan_generated_supertrends(session, context.bot)
     try:
         ok, reason = await feed.feed_healthy(session)
         if not ok:
@@ -186,21 +187,6 @@ async def scan(context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception:
         log.exception("Feed/market check failed")
         return
-
-    # Keep unresolved Pulse entries aligned to the latest Supertrend once per minute.
-    try:
-        for raw_chat_id in signals._db():
-            if not str(raw_chat_id).lstrip("-").isdigit():
-                continue
-            chat_id = int(raw_chat_id)
-            meta, active = signals.load_active(chat_id)
-            if not active or not any(s.strategy == "pulse" and s.result in ("PENDING", "NO DATA", "MTG_WAIT") for s in active):
-                continue
-            changed = await refresh_pulse_directions(session, active)
-            if changed:
-                signals.update_active(chat_id, active)
-    except Exception:
-        log.exception("Periodic Pulse Supertrend sync failed")
 
     targets: dict[str, set[int]] = {}
     for sym, chats in watchlist.items():
@@ -1608,8 +1594,9 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
                      min_payout: float | None = None, broker: str = "quotex",
                      strategy_mode: str = "auto", application=None, owner_id: int | None = None,
                      max_list: int | None = None, max_pairs: int | None = None,
-                     pro_auto: bool = False, history_days_limit: int | None = None) -> None:
-    if broker == "pocket_option":
+                     pro_auto: bool = False, history_days_limit: int | None = None,
+                     pulse_manual: bool | None = None) -> None:
+    if broker == "pocket_option" and strategy_mode not in ("pulse", ["pulse"], ("pulse",)):
         start_pocket_option_history_warmup(session)
         try:
             open_markets = await feed.get_open_markets(session, broker)
@@ -1696,7 +1683,7 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
                                                          minutes=minutes, window=window, min_payout=min_payout,
                                                          broker=broker, strategy_mode=strategy_mode,
                                                          list_limit=max_list, max_pairs=max_pairs,
-                                                         history_days_limit=history_days_limit)
+                                                         history_days_limit=history_days_limit, pulse_manual=pulse_manual)
         if sigs:
             owner_id = owner_id or chat_id
             owner_name = accounts.get(owner_id).get("name") or str(owner_id)
@@ -1836,15 +1823,15 @@ async def edit_summary(q, chat_id: int, session) -> None:
         await q.answer("No saved list yet.", show_alert=True)
         return
     try:
-        pulse_changed = await refresh_pulse_directions(session, sigs)
+        await sync_list_supertrend(session, chat_id, meta, sigs)
+        meta, sigs = signals.load_saved_list(chat_id, meta["id"])
         await signals.check_signals(session, sigs)
         signals.update_active(chat_id, sigs)
     except Exception as e:
         await q.answer(f"Check failed: {e}"[:190], show_alert=True)
         return
     extra = await pnl_update(user_id, meta["id"], meta, sigs, session)
-    if pulse_changed:
-        extra.insert(0, f"Pulse Supertrend updated {pulse_changed} pending signal direction(s).")
+    extra.extend(supertrend_change_lines(meta))
     await maybe_send_future_session_report(q.get_bot(), chat_id, meta, sigs, session)
     text = signals.format_summary(meta, sigs, extra)[:4090]
     visible_text = html.unescape(re.sub(r"</?pre>", "", text))
@@ -1894,7 +1881,7 @@ async def run_checker_for_broker(message, chat_id: int, session, broker: str) ->
     await maybe_send_future_session_report(message.get_bot(), chat_id, meta, sigs, session)
     label = "POCKET OPTION" if broker == "pocket_option" else "QUOTEX"
     availability = await checker_pair_availability(session, sigs, broker)
-    await send_summary(message, chat_id, signals.format_summary(meta, sigs, [f"BROKER: {label}", *availability, *extra]))
+    await send_summary(message, chat_id, signals.format_summary(meta, sigs, [f"BROKER: {label}", *availability, *extra, *supertrend_change_lines(meta)]))
 
 
 async def checker_pair_availability(session, sigs, broker):
@@ -1916,26 +1903,79 @@ async def checker_pair_availability(session, sigs, broker):
         return ["PAIR AVAILABILITY: ⚠️ couldn't refresh market status"]
 
 
-async def refresh_pulse_directions(session, sigs):
-    """Sync only unresolved Pulse signals to current Supertrend; return changed count."""
-    groups = {}
-    for signal in sigs:
-        if (signal.strategy == "pulse" and signal.result in ("PENDING", "NO DATA")
-                and datetime.fromisoformat(signal.entry) > signals.now_feed()):
-            groups.setdefault((signal.broker or "quotex", signal.pair), []).append(signal)
-    changed = 0
-    for (broker, pair), group in groups.items():
+async def sync_list_supertrend(session, chat_id, meta, sigs, cache=None):
+    """Align upcoming generated signals and persist direction changes for the checker."""
+    if not meta or meta.get("origin") != "bot_generated":
+        return [], []
+    cache = {} if cache is None else cache
+    keys = {(s.broker or "quotex", s.pair) for s in sigs
+            if s.result in ("PENDING", "NO DATA") and datetime.fromisoformat(s.entry) > signals.now_feed()}
+    async def read(key):
+        broker, pair = key
         try:
-            side = await signals.live_pulse_direction(session, pair, broker)
-            if side is None:
-                continue
-            for signal in group:
-                if signal.side != side:
-                    signal.side = side
-                    changed += 1
+            async with supertrend_scan_limit:
+                return await signals.live_pulse_direction(session, pair, broker, include_forming=True)
         except Exception:
-            log.exception("Pulse Supertrend refresh failed for %s", pair)
-    return changed
+            log.exception("Supertrend scan failed for %s %s", broker, pair)
+            return None
+    for key in keys:
+        if key not in cache:
+            cache[key] = asyncio.create_task(read(key))
+    sides = {key: await cache[key] for key in keys}
+    latest, current = signals.load_saved_list(chat_id, meta["id"])
+    if not latest:
+        return [], []
+    changes = []
+    for signal in current:
+        if signal.result not in ("PENDING", "NO DATA") or datetime.fromisoformat(signal.entry) <= signals.now_feed():
+            continue
+        side = sides.get((signal.broker or "quotex", signal.pair))
+        if not side:
+            continue
+        target = ("PUT" if side == "CALL" else "CALL") if signal.strategy == "reversal" else side
+        if signal.side != target:
+            entry = signals.feed_to_display(datetime.fromisoformat(signal.entry)).strftime("%H:%M")
+            stamp = signals.feed_to_display(signals.now_feed()).strftime("%m-%d %H:%M")
+            changes.append(f"{stamp} · {entry} · {signal.name or signal.pair} · {signal.side} → {target}")
+            signal.side = target
+    if changes:
+        history = (latest.get("supertrend_changes", []) + changes)[-50:]
+        signals.update_saved_list_by_id(chat_id, meta["id"], current, supertrend_changes=history)
+    errors = [pair for (_, pair), side in sides.items() if side is None]
+    return changes, errors
+
+
+async def scan_generated_supertrends(session, bot):
+    cache = {}
+    try:
+        for raw_id in signals._db():
+            if not str(raw_id).lstrip("-").isdigit():
+                continue
+            chat_id = int(raw_id)
+            notices = []
+            for meta in signals.list_saved(chat_id):
+                if meta.get("origin") != "bot_generated":
+                    continue
+                sigs = [signals.Signal(**item) for item in meta.get("signals", [])]
+                changes, _ = await sync_list_supertrend(session, chat_id, meta, sigs, cache)
+                if changes:
+                    notices.extend([f"List #{meta['id']}", *changes])
+            if notices:
+                try:
+                    for part in signals.chunks("SUPERTREND DIRECTION CHANGES\n" + "\n".join(notices)):
+                        await bot.send_message(chat_id, part)
+                except Exception:
+                    log.exception("Couldn't send Supertrend changes to chat %s", chat_id)
+    except Exception:
+        log.exception("Periodic Supertrend scan failed")
+
+
+supertrend_scan_limit = asyncio.Semaphore(feed.MAX_PARALLEL)
+
+
+def supertrend_change_lines(meta):
+    changes = (meta or {}).get("supertrend_changes", [])
+    return ["SUPERTREND DIRECTION CHANGES", *changes[-10:]] if changes else []
 
 
 async def future_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1970,7 +2010,7 @@ async def generate_from_state(q, session, st: dict, application, owner_id: int,
                        application=application, owner_id=owner_id, window=window,
                        min_conf=st.get("confidence"), max_list=st.get("quantity"),
                        max_pairs=8 if pro_auto else None, pro_auto=pro_auto,
-                       history_days_limit=14 if pro_auto else None)
+                       history_days_limit=14 if pro_auto else None, pulse_manual=st["mode"] == "manual")
 
 
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2198,32 +2238,10 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not sigs or not meta or meta.get("origin") != "bot_generated":
             await q.answer("Open a generated signal list first.", show_alert=True)
             return
-        changes = []
-        errors = []
-        groups = {}
-        for signal in sigs:
-            if signal.result not in ("PENDING", "NO DATA") or datetime.fromisoformat(signal.entry) <= signals.now_feed():
-                continue
-            groups.setdefault((signal.broker or "quotex", signal.pair), []).append(signal)
-        for (broker, pair), group in groups.items():
-            try:
-                side = await signals.live_pulse_direction(session, pair, broker, include_forming=True)
-                if side is None:
-                    errors.append(pair)
-                    continue
-                for signal in group:
-                    target_side = ("PUT" if side == "CALL" else "CALL") if signal.strategy == "reversal" else side
-                    if signal.side != target_side:
-                        old_side = signal.side
-                        signal.side = target_side
-                        entry = signals.feed_to_display(datetime.fromisoformat(signal.entry)).strftime("%H:%M")
-                        changes.append(f"{entry} · {signal.name or pair} · {old_side} → {target_side}")
-            except Exception:
-                log.exception("Supertrend refresh failed for %s", pair)
-                errors.append(pair)
-        signals.update_saved_list_by_id(chat_id, meta["id"], sigs)
+        changes, errors = await sync_list_supertrend(session, chat_id, meta, sigs)
+        meta, sigs = signals.load_saved_list(chat_id, meta["id"])
         note = f"Supertrend refreshed · {len(changes)} pending direction(s) changed."
-        details = [note, *changes]
+        details = [note, *supertrend_change_lines(meta)]
         if errors:
             details.append("Data unavailable for: " + ", ".join(dict.fromkeys(errors)))
         await q.answer(note[:190], show_alert=True)
@@ -2537,7 +2555,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await run_future(update.message, chat_id, session, None, st["market"], pairs=pairs,
                              window=win, min_payout=st.get("minp"),
                              broker=st.get("broker", "quotex"), strategy_mode=st.get("strategy", "auto"),
-                             application=context.application, owner_id=update.effective_user.id)
+                             application=context.application, owner_id=update.effective_user.id,
+                             pulse_manual=st["mode"] == "manual")
         return
     if chat_id in awaiting_paste and chat_id not in checker_choice:
         await update.message.reply_text("Choose the broker first using /checker.")
