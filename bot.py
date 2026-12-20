@@ -260,7 +260,7 @@ RESULT_MARKUP = InlineKeyboardMarkup([
     [btn("New List", "future", "success"), btn("Back to Home", "home", "danger")],
 ])
 RESULT_MARKUP_EMPTY = InlineKeyboardMarkup([[btn("New List", "future", "success"),
-                                            btn("Back to Home", "home", "danger")]])
+                                            btn("Back to Menu", "home", "danger")]])
 
 
 def result_markup(chat_id: int, has_sigs: bool) -> InlineKeyboardMarkup:
@@ -1752,9 +1752,9 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
                         f"{signals.MIN_HISTORY_DAYS} trading days needed yet. History checks are running in the background.")
                 target = status_msg or message
                 try:
-                    await target.edit_text(text)
+                    await target.edit_text(text, reply_markup=RESULT_MARKUP_EMPTY)
                 except Exception:
-                    await message.reply_text(text)
+                    await message.reply_text(text, reply_markup=RESULT_MARKUP_EMPTY)
                 return
             pair_cap = max_pairs or signals.AUTO_MAX_PAIRS
             if pairs is None and len(ready_pairs) > pair_cap:
@@ -1776,9 +1776,9 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
             text = "Couldn't check Pocket Option candle history right now. Please try again shortly."
             target = status_msg or message
             try:
-                await target.edit_text(text)
+                await target.edit_text(text, reply_markup=RESULT_MARKUP_EMPTY)
             except Exception:
-                await message.reply_text(text)
+                await message.reply_text(text, reply_markup=RESULT_MARKUP_EMPTY)
             return
     wait = (pro_ai_progress_text(0, 0, None, 0) if pro_auto else
             deep_analysis_text(0, 0, None, 0,
@@ -1843,7 +1843,7 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
                     log.exception("Generated signal group post failed for %s", list_meta["list_uid"])
     except Exception as e:
         log.exception("future failed")
-        await status.edit_text(f"Couldn't build the list: {e}")
+        await status.edit_text(f"Couldn't build the list: {e}", reply_markup=RESULT_MARKUP_EMPTY)
         return
     finally:
         heartbeat.cancel()
@@ -1855,7 +1855,7 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
     parts = list(signals.chunks(text))
     for i, part in enumerate(parts):
         last = i == len(parts) - 1
-        markup = result_markup(chat_id, bool(sigs)) if last and sigs else None
+        markup = (result_markup(chat_id, True) if sigs else RESULT_MARKUP_EMPTY) if last else None
         await message.reply_text(part, reply_markup=markup,
                                  parse_mode="HTML")
 
