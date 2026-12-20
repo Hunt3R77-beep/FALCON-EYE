@@ -286,6 +286,7 @@ def summary_markup(chat_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [btn("Refresh Results", "refresh", "primary")],
         [btn("Scan Current Supertrend", "checker:supertrend", "primary")],
+        [btn("Change Broker / Paste List", "checker:broker", "primary")],
         [btn(f"All Saved Lists ({n})", "saved", "primary")],
         [btn("💰 PNL Info", "pnl:list", "success")],
         [btn("New List", "future", "success"), btn("Back to Home", "home", "danger")],
@@ -295,6 +296,7 @@ def summary_markup(chat_id: int) -> InlineKeyboardMarkup:
 awaiting_paste: set[int] = set()
 checker_choice: dict[int, str] = {}
 independent_paste: set[int] = set()
+checker_watchers: dict[int, asyncio.Task] = {}
 history_update_lock = asyncio.Lock()
 
 LINE = "━━━━━━━━━━━━━━━━━━━━"
@@ -1915,12 +1917,94 @@ async def auto_results_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         schedule_auto_results(context.application, chat_id, meta, attempt + 1, delay=min(300, 30 * (attempt + 1)))
 
 
-async def send_summary(message, chat_id: int, text: str, controls: bool = True) -> None:
+async def send_summary(message, chat_id: int, text: str, controls: bool = True) -> list:
     markup = summary_markup(chat_id) if controls else None
     parts = list(signals.chunks(text))
+    messages = []
     for i, part in enumerate(parts):
-        await message.reply_text(part, reply_markup=markup if i == len(parts) - 1 else None,
-                                 parse_mode="HTML")
+        messages.append(await message.reply_text(part, reply_markup=markup if i == len(parts) - 1 else None,
+                                                 parse_mode="HTML"))
+    return messages
+
+
+def stop_checker_watch(chat_id: int) -> None:
+    task = checker_watchers.pop(chat_id, None)
+    if task and task is not asyncio.current_task():
+        task.cancel()
+
+
+def watch_checker(application, chat_id: int, uid: int, list_id: int, messages: list,
+                  extra_lines: list | None = None, markup=None) -> None:
+    """Refresh the open checker message as this list's candles close."""
+    stop_checker_watch(chat_id)
+    if not messages:
+        return
+
+    async def monitor():
+        current_messages = list(messages)
+        try:
+            while True:
+                await asyncio.sleep(15)
+                meta, sigs = signals.load_active(chat_id)
+                if not meta or meta["id"] != list_id or not sigs:
+                    return
+                now = signals.now_feed()
+                due = [s for s in sigs if s.result in signals.ACTIVE_RESULTS
+                       and datetime.fromisoformat(s.entry) + timedelta(seconds=60 + signals.SETTLE_SECONDS) <= now
+                       and now < datetime.fromisoformat(s.entry) + timedelta(minutes=30)]
+                future = any(s.result in signals.ACTIVE_RESULTS
+                             and datetime.fromisoformat(s.entry) + timedelta(minutes=30) > now for s in sigs)
+                if not future:
+                    return
+                if not due:
+                    continue
+                before = [(s.result, s.payout) for s in sigs]
+                try:
+                    await signals.check_signals(application.bot_data["session"], due)
+                    active, latest = signals.load_active(chat_id)
+                    if not active or active["id"] != list_id:
+                        return
+                    # Preserve edits made while the candle feed was being queried.
+                    checked = {(s.entry, s.pair, s.side, s.strategy): s for s in due}
+                    for s in latest:
+                        match = checked.get((s.entry, s.pair, s.side, s.strategy))
+                        if match and s.result in signals.ACTIVE_RESULTS:
+                            s.result, s.payout, s.broker = match.result, match.payout, match.broker
+                    sigs = latest
+                    if before == [(s.result, s.payout) for s in sigs]:
+                        continue
+                    signals.update_saved_list_by_id(chat_id, list_id, sigs)
+                    extra = list(extra_lines or [])
+                    if meta.get("origin") == "bot_generated":
+                        pnl.sync(uid, list_id, meta, sigs)
+                        extra += [pnl.summary_line(uid, list_id), *pnl.next_trade_lines(uid)]
+                    parts = list(signals.chunks(signals.format_summary(meta, sigs, extra)))
+                    buttons = markup if markup is not None else summary_markup(chat_id)
+                    for i, part in enumerate(parts):
+                        keyboard = buttons if i == len(parts) - 1 else None
+                        if i < len(current_messages):
+                            try:
+                                await current_messages[i].edit_text(part, parse_mode="HTML", reply_markup=keyboard)
+                            except BadRequest as exc:
+                                if "not modified" not in str(exc).lower():
+                                    raise
+                        else:
+                            current_messages.append(await application.bot.send_message(
+                                chat_id, part, parse_mode="HTML", reply_markup=keyboard))
+                    for old in current_messages[len(parts):]:
+                        await old.delete()
+                    current_messages = current_messages[:len(parts)]
+                except BadRequest as exc:
+                    if "message to edit not found" in str(exc).lower():
+                        return
+                    log.exception("Automatic checker message edit failed for chat %s", chat_id)
+                except Exception:
+                    log.exception("Automatic checker refresh failed for chat %s list %s", chat_id, list_id)
+        finally:
+            if checker_watchers.get(chat_id) is asyncio.current_task():
+                checker_watchers.pop(chat_id, None)
+
+    checker_watchers[chat_id] = asyncio.create_task(monitor(), name=f"checker-{chat_id}-{list_id}")
 
 
 async def maybe_send_future_session_report(bot, chat_id: int, meta: dict | None,
@@ -1947,7 +2031,7 @@ async def maybe_send_future_session_report(bot, chat_id: int, meta: dict | None,
         return False
 
 
-async def edit_summary(q, chat_id: int, session) -> None:
+async def edit_summary(q, chat_id: int, session, application) -> None:
     user_id = q.from_user.id if getattr(q, "from_user", None) else chat_id
     """Refresh Results / open a saved list: edit the summary IN PLACE. Never posts a new message.
     Problems and 'nothing changed' are shown as a small popup instead."""
@@ -1969,6 +2053,7 @@ async def edit_summary(q, chat_id: int, session) -> None:
         await publish_supertrend_changes(q.get_bot(), chat_id, meta["id"])
     await maybe_send_future_session_report(q.get_bot(), chat_id, meta, sigs, session)
     text = signals.format_summary(meta, sigs, extra)[:4090]
+    watch_checker(application, chat_id, user_id, meta["id"], [msg])
     visible_text = html.unescape(re.sub(r"</?pre>", "", text))
     if visible_text.strip() == (msg.text or "").strip():
         await q.answer("No new results yet")        # identical text: Telegram would reject the edit anyway
@@ -1980,7 +2065,7 @@ async def edit_summary(q, chat_id: int, session) -> None:
     await q.answer()
 
 
-async def run_checker(message, chat_id: int, session) -> None:
+async def run_checker(message, chat_id: int, session, application, uid: int) -> None:
     independent_paste.discard(chat_id)
     meta, sigs = signals.load_active(chat_id)
     if not sigs:
@@ -1991,13 +2076,17 @@ async def run_checker(message, chat_id: int, session) -> None:
             [btn("🔵 Quotex", "cb:quotex", "primary"), btn("🟣 Pocket Option", "cb:pocket_option", "success")]
         ]))
         return
+    await run_checker_for_broker(message, chat_id, session, sigs[0].broker, application, uid)
+
+
+async def choose_checker_broker(message) -> None:
     await message.reply_text("Select a broker to check the current list, or paste another list separately:", reply_markup=InlineKeyboardMarkup([
         [btn("🔵 Check with Quotex", "cb:quotex", "primary"), btn("🟣 Check with Pocket Option", "cb:pocket_option", "success")],
         [btn("📋 Paste a Separate List", "checker:paste", "success")],
     ]))
 
 
-async def run_checker_for_broker(message, chat_id: int, session, broker: str) -> None:
+async def run_checker_for_broker(message, chat_id: int, session, broker: str, application, uid: int) -> None:
     meta, sigs = signals.load_active(chat_id)
     if not sigs:
         await message.reply_text(
@@ -2016,7 +2105,8 @@ async def run_checker_for_broker(message, chat_id: int, session, broker: str) ->
     await maybe_send_future_session_report(message.get_bot(), chat_id, meta, sigs, session)
     label = "POCKET OPTION" if broker == "pocket_option" else "QUOTEX"
     availability = await checker_pair_availability(session, sigs, broker)
-    await send_summary(message, chat_id, signals.format_summary(meta, sigs, [f"BROKER: {label}", *availability, *extra]))
+    messages = await send_summary(message, chat_id, signals.format_summary(meta, sigs, [f"BROKER: {label}", *availability, *extra]))
+    watch_checker(application, chat_id, uid, meta["id"], messages, [f"BROKER: {label}", *availability])
 
 
 async def checker_pair_availability(session, sigs, broker):
@@ -2147,7 +2237,8 @@ async def future_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def checker_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await guard(update):
         return
-    await run_checker(update.message, update.effective_chat.id, context.application.bot_data["session"])
+    await run_checker(update.message, update.effective_chat.id, context.application.bot_data["session"],
+                      context.application, update.effective_user.id)
 
 
 async def show(q, text: str, markup, parse_mode: str | None = None) -> None:
@@ -2188,6 +2279,8 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if data not in ("home", "noop", "chan", "chdis", "vipchannel") and not accounts.has_access(user.id):
         await q.answer(f"Subscription required. Contact {accounts.ADMIN_CONTACT}.", show_alert=True)
         return
+    if data not in ("refresh", "checker:supertrend", "noop") and not data.startswith("sl:"):
+        stop_checker_watch(chat_id)
     if data == "postch":                              # post the active list to the connected channel
         meta, _ = signals.load_active(chat_id)
         acct = accounts.get(user.id)
@@ -2209,7 +2302,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if data == "refresh" or data.startswith("sl:"):   # edit in place, no new messages
         if data.startswith("sl:"):
             signals.set_active(chat_id, int(data.split(":")[1]))
-        await edit_summary(q, chat_id, session)
+        await edit_summary(q, chat_id, session, context.application)
         return
     await q.answer()
 
@@ -2395,7 +2488,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif data == "future":
         await show(q, GEN_HEADER + "👉 Step 1: Select Broker:", STEP1_MARKUP)
     elif data == "checker":                           # from a signal list: summary as a NEW message
-        await run_checker(q.message, chat_id, session)
+        await run_checker(q.message, chat_id, session, context.application, user.id)
+    elif data == "checker:broker":
+        await choose_checker_broker(q.message)
     elif data == "checker:supertrend":
         meta, sigs = signals.load_active(chat_id)
         if not sigs or not meta or meta.get("origin") != "bot_generated":
@@ -2452,7 +2547,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if broker not in ("quotex", "pocket_option"):
             await q.answer("Unknown broker", show_alert=True)
         elif signals.load_active(chat_id)[1] and chat_id not in independent_paste:
-            await run_checker_for_broker(q.message, chat_id, session, broker)
+            await run_checker_for_broker(q.message, chat_id, session, broker, context.application, user.id)
         else:
             checker_choice[chat_id] = broker
             awaiting_paste.add(chat_id)
@@ -2786,9 +2881,14 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     availability = await checker_pair_availability(session, sigs, checker_broker)
     summary_text = signals.format_summary(imported_meta, sigs, [f"BROKER: {label}", *availability, *extra])
     if admin_manual_list:
-        await update.message.reply_text(summary_text, reply_markup=admin_manual_result_markup(chat_id, has_nonwinners, lid), parse_mode="HTML")
+        markup = admin_manual_result_markup(chat_id, has_nonwinners, lid)
+        messages = [await update.message.reply_text(summary_text, reply_markup=markup, parse_mode="HTML")]
     else:
-        await send_summary(update.message, chat_id, summary_text, controls=not preserve_active)
+        messages = await send_summary(update.message, chat_id, summary_text, controls=not preserve_active)
+        markup = None
+    if not preserve_active:
+        watch_checker(context.application, chat_id, update.effective_user.id, lid, messages,
+                      [f"BROKER: {label}", *availability], markup)
     independent_paste.discard(chat_id)
 
 
@@ -2893,7 +2993,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(time|trend|reversal|pullback|breakout|pulse)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(time|trend|reversal|pullback|breakout|pulse)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
