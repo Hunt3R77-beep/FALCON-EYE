@@ -1656,6 +1656,8 @@ def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | l
         lines.append("✅¹ = won on the 1st martingale step")
     if nodata:
         lines.append("❓ = candle not available (too old, pair closed, or feed gap)")
+    accuracy = f"{wins / (wins + losses) * 100:.1f}%" if wins + losses else "n/a"
+    lines.append(f"🎯 Current list accuracy: {accuracy} ({wins}W / {losses}L)")
     lines.append(f"🕊 {BOT_NAME}")
     return "\n".join(line if line.startswith("<pre>") else html.escape(line) for line in lines)
 
@@ -1690,7 +1692,8 @@ def format_session_report(meta: dict | None, sigs: list[Signal]) -> str:
         low_otc_payout = is_avoided(signal)
         result_icon = ICONS.get(signal.result, "❓") + ("⚠️" if low_otc_payout else "")
         lines.append(f"□ M1 {pair} - {time_label} - {signal.side}  {result_icon}")
-    lines += [LINE, f"🕊 {BOT_NAME}"]
+    accuracy = f"{wins / settled * 100:.1f}%" if settled else "n/a"
+    lines += [LINE, f"🎯 Session accuracy: {accuracy} ({wins}W / {losses}L)", f"🕊 {BOT_NAME}"]
     return "\n".join(lines)
 
 

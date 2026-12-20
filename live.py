@@ -278,7 +278,8 @@ def format_report(sess: dict) -> str:
         result = i.get("result") or "NO DATA"
         icon = "⚠️ AVOID" if is_ignored(i) and result == "LOSS" else icons.get(result, "❓")
         lines.append(f"❐ M1 {i['name'].upper()} - {tm} - {i['side']}  {icon}")
-    lines += [signals.LINE, f"🕊 {signals.BOT_NAME}"]
+    lines += [signals.LINE, f"🎯 Session accuracy: {_rate(t['wins'], settled)} ({t['wins']}W / {t['losses']}L)",
+              f"🕊 {signals.BOT_NAME}"]
     return "\n".join(lines)
 
 
