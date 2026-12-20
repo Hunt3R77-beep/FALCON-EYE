@@ -334,6 +334,7 @@ STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
     [btn("Trend Reversal", "strat:reversal", "primary")],
     [btn("↩️ Trend Pullback", "strat:pullback", "primary"), btn("🚀 Breakout Retest", "strat:breakout", "primary")],
     [btn("⚡ Pulse", "strat:pulse", "success")],
+    [btn("Override", "strat:override", "primary")],
     [btn("Back to Market", "strategyback", "danger")],
 ])
 
@@ -366,14 +367,15 @@ def strategy_label(mode: str) -> str:
         return "MANUAL · " + ", ".join(strategy_label(item) for item in mode)
     return {"auto": "AUTO (AI) · ALL STRATEGIES", "time": "TIME OF DAY",
             "trend": "TREND", "reversal": "TREND REVERSAL", "pullback": "TREND PULLBACK", "breakout": "BREAKOUT RETEST",
-            "pulse": "PULSE"}.get(mode, "AUTO (AI)")
+            "pulse": "PULSE", "override": "OVERRIDE"}.get(mode, "AUTO (AI)")
 
 
 def strategy_text(st: dict) -> str:
     return ("▬▬ STRATEGY SELECTION ▬▬\n" + LINE + "\n"
             f"🌐 MARKET: {mlabel(st['market'])}\n"
             f"🎯 PAYOUT FILTER: >= {st.get('minp', MIN_PAYOUT):.0f}%\n"
-            "🧠 Choose a strategy. Pulse uses Supertrend (10, 3).")
+            "🧠 Choose a strategy. Pulse uses Supertrend (10, 3).\n"
+            "Override uses confirmed 2-period fractals, with entry 4 minutes after the pivot.")
 
 
 def manual_text(st: dict) -> str:
@@ -2134,7 +2136,8 @@ async def sync_list_supertrend(session, chat_id, meta, sigs, cache=None):
         return [], []
     cache = {} if cache is None else cache
     keys = {(s.broker or "quotex", s.pair) for s in sigs
-            if s.result in ("PENDING", "NO DATA") and datetime.fromisoformat(s.entry) > signals.now_feed()}
+            if s.strategy != "override" and s.result in ("PENDING", "NO DATA")
+            and datetime.fromisoformat(s.entry) > signals.now_feed()}
     async def read(key):
         broker, pair = key
         try:
@@ -2152,7 +2155,7 @@ async def sync_list_supertrend(session, chat_id, meta, sigs, cache=None):
         return [], []
     changes = []
     for signal in current:
-        if signal.result not in ("PENDING", "NO DATA") or datetime.fromisoformat(signal.entry) <= signals.now_feed():
+        if signal.strategy == "override" or signal.result not in ("PENDING", "NO DATA") or datetime.fromisoformat(signal.entry) <= signals.now_feed():
             continue
         side = sides.get((signal.broker or "quotex", signal.pair))
         if not side:
@@ -2606,7 +2609,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                    STEP_MARKET_MARKUP)
     elif data.startswith("strat:"):
         strategy = data.split(":", 1)[1]
-        if not st or strategy not in ("time", "trend", "reversal", "pullback", "breakout", "pulse"):
+        if not st or strategy not in ("time", "trend", "reversal", "pullback", "breakout", "pulse", "override"):
             await q.answer("Unknown strategy", show_alert=True)
             return
         st["strategy"] = strategy
@@ -2993,7 +2996,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(time|trend|reversal|pullback|breakout|pulse)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3

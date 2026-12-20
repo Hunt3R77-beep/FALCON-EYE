@@ -213,8 +213,8 @@ def find_patterns(df: pd.DataFrame | None, min_rate: float = MIN_RATE):
     return detail, oos
 
 
-def pulse_direction(frame: pd.DataFrame | None, broker: str = "quotex", include_forming: bool = False) -> str | None:
-    """Read Supertrend with optional use of the current forming candle."""
+def pulse_direction(frame: pd.DataFrame | None, broker: str = "quotex", include_forming: bool = True) -> str | None:
+    """Read the latest available Supertrend color, including the forming candle live."""
     import backtest
     if frame is None or frame.empty:
         return None
@@ -229,7 +229,7 @@ def pulse_direction(frame: pd.DataFrame | None, broker: str = "quotex", include_
     return "CALL" if direction > 0 else "PUT" if direction < 0 else None
 
 
-async def live_pulse_direction(session, pair: str, broker: str, include_forming: bool = False) -> str | None:
+async def live_pulse_direction(session, pair: str, broker: str, include_forming: bool = True) -> str | None:
     payload = await feed.api_get(session, "/candles", broker=broker, pair=pair, count=100)
     return pulse_direction(feed.parse_candles(payload, broker), broker, include_forming)
 
@@ -241,17 +241,84 @@ def supertrend_target(side: str | None, strategy: str, broker: str) -> str | Non
     return ("PUT" if side == "CALL" else "CALL") if reverse else side
 
 
+def fractal_override_events(frame: pd.DataFrame) -> pd.Series:
+    """Confirmed two-left/two-right pivots, indexed by the pivot's open time.
+
+    A high fractal (green/up arrow) gives PUT, a low fractal gives CALL.
+    The pivot is usable only after the two right-hand candles close.
+    """
+    high, low = frame["high"], frame["low"]
+    upper = (high > high.shift(1)) & (high > high.shift(2)) & (high > high.shift(-1)) & (high > high.shift(-2))
+    lower = (low < low.shift(1)) & (low < low.shift(2)) & (low < low.shift(-1)) & (low < low.shift(-2))
+    times = frame.index.to_series()
+    contiguous = times.shift(2).eq(times - pd.Timedelta(minutes=2)) & times.shift(-2).eq(times + pd.Timedelta(minutes=2))
+    # Check each interval as well, so missing candles cannot create pivots.
+    for offset in (-1, 1):
+        contiguous &= times.shift(offset).eq(times - pd.Timedelta(minutes=offset))
+    result = pd.Series(0, index=frame.index, dtype=int)
+    result.loc[upper & ~lower & contiguous] = -1
+    result.loc[lower & ~upper & contiguous] = 1
+    return result
+
+
+def override_setups(history, live, broker, start, end):
+    """Score prior trading days and return confirmed live pivots at pivot + 4m."""
+    if history is None or live is None or history.empty or live.empty:
+        return []
+    history, live = history.copy(), live.copy()
+    if not CANDLE_TIME_IS_OPEN:
+        history.index -= pd.Timedelta(minutes=1)
+        live.index -= pd.Timedelta(minutes=1)
+    now = datetime.utcnow() + timedelta(hours=6 if broker == "pocket_option" else FEED_UTC)
+    past = history.loc[history.index.normalize() < pd.Timestamp(now).normalize()]
+    days = past.index.normalize().unique().sort_values()[-14:]
+    if len(days) < 5:
+        return []
+    # Keep earlier candles for pivot context while scoring only the selected dates.
+    pivots = fractal_override_events(past)
+    scores = {-1: [0, 0], 1: [0, 0]}
+    for pivot, direction in pivots[pivots != 0].items():
+        entry = pivot + pd.Timedelta(minutes=4)
+        if entry.normalize() not in days or entry not in past.index:
+            continue
+        candle = past.loc[entry]
+        values = [candle.get(k) for k in ("open", "high", "low", "close")]
+        if not all(pd.notna(v) for v in values):
+            continue
+        opening, high, low, closing = values
+        if high < low:
+            continue
+        body = abs(closing - opening)
+        doji = body <= max(max(abs(opening), abs(closing), 1.0) * 1e-12, (high - low) * DOJI_BODY_RATIO)
+        win = doji or (closing > opening if direction == 1 else closing < opening)
+        scores[direction][0] += int(win)
+        scores[direction][1] += 1
+    closed = live.loc[live.index + pd.Timedelta(minutes=1) <= now]
+    if len(closed) < 5:
+        return []
+    events = fractal_override_events(closed)
+    setups = []
+    for pivot, direction in events[events != 0].tail(2).items():
+        entry = pivot + pd.Timedelta(minutes=4)
+        wins, total = scores[direction]
+        if start <= entry < end and entry > now and total:
+            setups.append((entry, "CALL" if direction == 1 else "PUT", wins / total, total))
+    return setups
+
+
 def confirmed_setup(df: pd.DataFrame, live: pd.DataFrame, broker: str, min_rate: float,
                     strategy: str, payout: float):
     """Score confirmed pullbacks or retests across the last 14 trading dates."""
     import backtest
     if live is None or live.empty:
         return None
+    # Verify direction against the current Supertrend color before restricting
+    # the setup calculation to closed candles.
+    side = pulse_direction(live, broker, include_forming=True)
     cutoff = datetime.utcnow() + timedelta(hours=6 if broker == "pocket_option" else FEED_UTC)
     live = live.loc[live.index + pd.Timedelta(minutes=1) <= cutoff]
     if len(live) < 40:
         return None
-    side = pulse_direction(live, broker)
     if side is None:
         return None
     today = pd.Timestamp(now_feed()).normalize()
@@ -834,7 +901,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
     history_days_limit = history_days_limit or MAX_HISTORY_DAYS
     list_limit = max(1, min(int(list_limit or MAX_LIST), 40))
     minimum_gap = max(3, MIN_GAP_MIN)
-    strategy_names = ("time", "trend", "reversal", "pullback", "breakout", "pulse")
+    strategy_names = ("time", "trend", "reversal", "pullback", "breakout", "pulse", "override")
     if strategy_mode == "auto":
         strategies = strategy_names
     elif isinstance(strategy_mode, (list, tuple)):
@@ -889,7 +956,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
         n_slots = max(0, int((end - start).total_seconds() // 60))
     else:
         start = now_feed().replace(second=0, microsecond=0) + timedelta(minutes=LEAD_MIN)
-        if strategies in (("breakout",), ("pullback",)):
+        if strategies in (("breakout",), ("pullback",), ("override",)):
             start = now_feed().replace(second=0, microsecond=0) + timedelta(minutes=1)
         n_slots = minutes or hours * 60
     slots = [start + timedelta(minutes=i) for i in range(max(n_slots, 1))]
@@ -904,13 +971,15 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
 
     async def _load(pr):
         try:
-            frame = None if strategies == ("pulse",) else await load_history(session, pr, history_days_limit, broker)
+            # Allow for weekends when collecting up to 14 trading dates.
+            required_days = max(history_days_limit, 21) if "override" in strategies else history_days_limit
+            frame = None if strategies == ("pulse",) else await load_history(session, pr, required_days, broker)
             if frame is not None and not frame.empty:
-                cutoff = frame.index.max() - pd.Timedelta(days=history_days_limit)
+                cutoff = frame.index.max() - pd.Timedelta(days=required_days)
                 frame = frame.loc[frame.index >= cutoff]
             live_side = None
             breakout_frame = None
-            if "breakout" in strategies or "pullback" in strategies:
+            if any(s in strategies for s in ("breakout", "pullback", "override")):
                 try:
                     payload = await feed.api_get(session, "/candles", broker=broker, pair=pr, count=200)
                     breakout_frame = feed.parse_candles(payload, broker)
@@ -955,11 +1024,21 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
             day_counts.append(nd)
             short += nd < MIN_HISTORY_DAYS
             used += 1
+            if "override" in strategies:
+                override_start = start if window else now_feed().replace(second=0, microsecond=0) + timedelta(minutes=1)
+                override_end = end if window else slots[-1] + timedelta(minutes=1)
+                for entry, side, score, count in await asyncio.to_thread(
+                        override_setups, df, breakout_frame, broker, override_start, override_end):
+                    cands.append(Signal(pr, entry.isoformat(), side, payout=payouts[pr], name=names[pr],
+                                        broker=broker, strategy="override", model_score=score * 100,
+                                        filter_rate=score, ta_votes=1, oos_n=count))
             # Each method contributes a time-of-day pattern vote. We rank
             # candidates by distinct-method agreement and historical direction
             # consistency; no positive-EV or minimum-OOS-trade gate is applied.
             slot_votes: dict[int, dict[str, dict[str, tuple[float, float, int]]]] = {}
             for strategy in strategies:
+                if strategy == "override":
+                    continue
                 if strategy == "pulse":
                     if pulse_side:
                         for ts in pulse_slots:
@@ -1718,7 +1797,7 @@ async def known_symbols(session, broker: str = "quotex"):
 TIME_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
 CALL_RE = re.compile(r"\b(call|buy|up|higher)\b|🟢|🔼|⬆|📈", re.I)
 PUT_RE = re.compile(r"\b(put|sell|down|lower)\b|🔴|🔽|⬇|📉", re.I)
-STRATEGY_RE = re.compile(r"\b(?:strategy|strat|model)\s*[:=\-]\s*(time(?:\s+of\s+day)?|trend|mean\s*reversion|meanrev|rsi|ema(?:\s+cross)?|streak|pulse)\b", re.I)
+STRATEGY_RE = re.compile(r"\b(?:strategy|strat|model)\s*[:=\-]\s*(time(?:\s+of\s+day)?|trend|mean\s*reversion|meanrev|rsi|ema(?:\s+cross)?|streak|pulse|override)\b", re.I)
 
 
 def _parse_strategy(text: str) -> str:
@@ -1727,7 +1806,7 @@ def _parse_strategy(text: str) -> str:
     if not value:
         normalized = unicodedata.normalize("NFKC", text).lower()
         for token, strategy in (("pulse", "pulse"), ("streak", "streak"), ("meanrev", "meanrev"),
-                                ("rsi", "rsi"), ("ema", "ema"), ("trend", "trend"),
+                                ("override", "override"), ("rsi", "rsi"), ("ema", "ema"), ("trend", "trend"),
                                 ("timeofday", "time"), ("tod", "time")):
             if re.search(rf"\b{token}\b", normalized):
                 return strategy
