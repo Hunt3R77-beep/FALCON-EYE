@@ -375,7 +375,7 @@ def strategy_text(st: dict) -> str:
             f"🌐 MARKET: {mlabel(st['market'])}\n"
             f"🎯 PAYOUT FILTER: >= {st.get('minp', MIN_PAYOUT):.0f}%\n"
             "🧠 Choose a strategy. Pulse uses Supertrend (10, 3).\n"
-            "Override uses confirmed 2-period fractals, with entry 4 minutes after the pivot.")
+            "Override uses confirmed 2-period fractals, entering on candle 4 (3 minutes after the pivot opens).")
 
 
 def manual_text(st: dict) -> str:

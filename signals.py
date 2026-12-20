@@ -262,7 +262,7 @@ def fractal_override_events(frame: pd.DataFrame) -> pd.Series:
 
 
 def override_setups(history, live, broker, start, end):
-    """Score prior trading days and return confirmed live pivots at pivot + 4m."""
+    """Score prior trading days and enter on candle four, counting the pivot as one."""
     if history is None or live is None or history.empty or live.empty:
         return []
     history, live = history.copy(), live.copy()
@@ -278,7 +278,7 @@ def override_setups(history, live, broker, start, end):
     pivots = fractal_override_events(past)
     scores = {-1: [0, 0], 1: [0, 0]}
     for pivot, direction in pivots[pivots != 0].items():
-        entry = pivot + pd.Timedelta(minutes=4)
+        entry = pivot + pd.Timedelta(minutes=3)
         if entry.normalize() not in days or entry not in past.index:
             continue
         candle = past.loc[entry]
@@ -299,7 +299,7 @@ def override_setups(history, live, broker, start, end):
     events = fractal_override_events(closed)
     setups = []
     for pivot, direction in events[events != 0].tail(2).items():
-        entry = pivot + pd.Timedelta(minutes=4)
+        entry = pivot + pd.Timedelta(minutes=3)
         wins, total = scores[direction]
         if start <= entry < end and entry > now and total:
             setups.append((entry, "CALL" if direction == 1 else "PUT", wins / total, total))
