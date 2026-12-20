@@ -247,6 +247,7 @@ def menu_for(uid: int) -> InlineKeyboardMarkup:
         [btn("🟢 Future Signals", "future", "success"), btn("🟣 Signal Checker", "checker", "primary")],
         [btn("📡 Future Live Signal", "live", "success")],
         [btn("🏆 Top Falcons", "topfalcons", "primary")],
+        [btn("🎯 Strategy of the Day", "strategyday", "success")],
         [btn("📊 Performance", "performance", "primary"), btn("💰 PNL", "pnl", "success")],
         [btn("📣 Connected Channel", "chan", "primary")],
         [btn("⭐ VIP Channel", "vipchannel", "success")],
@@ -336,6 +337,7 @@ STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
 
 STEP2_MARKUP = InlineKeyboardMarkup([
     [btn("Auto (All Pairs)", "fa", "success")],
+    [btn("⭐ Recommended Pairs", "recommended", "success")],
     [btn("Manual Select Pairs", "fman", "primary")],
     [btn("Back", "future", "danger")],
 ])
@@ -806,6 +808,121 @@ async def pnl_view(q, chat_id: int, user, session, view: str) -> None:
         await show(q, (text + note)[:4090], PNL_LIST_MARKUP)
     else:
         await show(q, (pnl.home_text(user.id) + note)[:4090], PNL_MARKUP)
+
+
+def daily_strategy_stats() -> list[dict]:
+    """Collect unique settled signals for the current display date."""
+    today = signals.feed_to_display(signals.now_feed()).date()
+    outcomes = {}
+
+    def add(item):
+        result = item.get("result")
+        if result not in ("WIN", "WIN1", "LOSS", "LOSS_TIE"):
+            return
+        try:
+            entry = datetime.fromisoformat(item["entry"])
+            if signals.feed_to_display(entry).date() != today:
+                return
+            key = (item.get("broker") or "quotex", item["pair"], entry.isoformat(),
+                   item["side"], item.get("strategy") or "time")
+        except (KeyError, TypeError, ValueError):
+            return
+        outcomes.setdefault(key, result in ("WIN", "WIN1"))
+
+    try:
+        with open(signals.LEARNING_DB_FILE, encoding="utf-8") as file:
+            seen = json.load(file).get("seen", {})
+    except (OSError, ValueError, AttributeError):
+        seen = {}
+    for key, result in seen.items():
+        parts = key.split("|")
+        if len(parts) in (4, 5):
+            broker, pair, entry, side = parts[:4]
+            add(dict(broker=broker, pair=pair, entry=entry, side=side,
+                     strategy=parts[4] if len(parts) == 5 else "time", result=result))
+    for uid, saved in signals._db().items():
+        try:
+            chat = signals._chat({uid: saved}, int(uid))
+        except (ValueError, TypeError):
+            continue
+        for group in chat.get("lists", []):
+            for item in group.get("signals", []):
+                add(item)
+    for ledger in pnl._load().values():
+        if isinstance(ledger, dict):
+            for group in ledger.get("lists", {}).values():
+                for item in group.get("signals", []):
+                    add(item)
+    for session in live._load().values():
+        if isinstance(session, dict) and "user_id" in session:
+            for item in session.get("items", []):
+                if item.get("status") in ("pending", "sent"):
+                    add(item)
+    grouped = {}
+    for (broker, pair, entry, side, strategy), win in outcomes.items():
+        counts = grouped.setdefault((broker, pair, strategy), [0, 0])
+        counts[0 if win else 1] += 1
+    return [dict(broker=b, pair=p, strategy=s, wins=w, losses=l)
+            for (b, p, s), (w, l) in grouped.items()]
+
+
+def rank_counts(rows, keys):
+    grouped = {}
+    for row in rows:
+        key = tuple(row[k] for k in keys)
+        counts = grouped.setdefault(key, [0, 0])
+        counts[0] += row["wins"]
+        counts[1] += row["losses"]
+    result = [dict(zip(keys, key), wins=w, losses=l) for key, (w, l) in grouped.items()]
+    return sorted(result, key=lambda r: (-r["wins"] / (r["wins"] + r["losses"]),
+                                         -(r["wins"] + r["losses"]), tuple(r[k] for k in keys)))
+
+
+def accuracy_text(row):
+    w, l = row["wins"], row["losses"]
+    return f"{100 * w / (w + l):.1f}% ({w}W / {l}L)"
+
+
+def strategy_day_text():
+    rows = daily_strategy_stats()
+    strategies = rank_counts(rows, ("strategy",))
+    today = signals.feed_to_display(signals.now_feed()).date()
+    lines = [f"🎯 STRATEGY OF THE DAY · {today:%Y-%m-%d}", LINE]
+    if not strategies:
+        lines.append("No settled trades recorded today.")
+    else:
+        best = strategies[0]
+        lines += [f"🏆 {strategy_label(best['strategy'])}", accuracy_text(best),
+                  f"Settled trades: {best['wins'] + best['losses']}", "", "📊 TODAY'S STRATEGY RANKING"]
+        for i, row in enumerate(strategies, 1):
+            lines.append(f"{i}. {strategy_label(row['strategy'])} · {accuracy_text(row)}")
+    for broker, label in (("quotex", "QUOTEX"), ("pocket_option", "POCKET OPTION")):
+        lines += ["", f"🔥 TOP 5 PAIRS · {label}"]
+        ranked = rank_counts([r for r in rows if r["broker"] == broker], ("pair", "strategy"))
+        used = set()
+        for row in ranked:
+            if row["pair"] in used:
+                continue
+            used.add(row["pair"])
+            lines.append(f"{len(used)}. {row['pair']} · {strategy_label(row['strategy'])} · {accuracy_text(row)}")
+            if len(used) == 5:
+                break
+        if not used:
+            lines.append("No settled trades today.")
+    lines += ["", "Ranked by win rate, then settled trade count. Small samples can be misleading."]
+    return "\n".join(lines)[:4090]
+
+
+def recommended_rows(st):
+    strategy = st.get("strategy", "auto")
+    rows = [r for r in daily_strategy_stats()
+            if r["broker"] == st["broker"] and r["pair"] in st["elig"]
+            and (strategy == "auto" or r["strategy"] == strategy)]
+    ranked = rank_counts(rows, ("pair", "strategy"))
+    unique = {}
+    for row in ranked:
+        unique.setdefault(row["pair"], row)
+    return list(unique.values())[:5]
 
 
 async def performance_view(q, user, session) -> None:
@@ -2114,6 +2231,11 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         board = top_falcons_text()
         await refresh_top_falcon_profiles(context.bot, board)
         await show(q, top_falcons_text(), TOP_FALCONS_MARKUP)
+    elif data == "strategyday":
+        await show(q, strategy_day_text(), InlineKeyboardMarkup([
+            [btn("🔄 Refresh", "strategyday", "success")],
+            [btn("Back to Home", "home", "danger")],
+        ]))
     elif data == "performance":
         await performance_view(q, user, session)
     elif data == "chan":
@@ -2448,6 +2570,32 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif data == "fa":                                # Auto -> time window, scan all filter rates
         st["mode"] = "auto"
         await show_time_window(q, st)
+    elif data == "recommended":
+        rows = recommended_rows(st)
+        lines = ["⭐ RECOMMENDED PAIRS", LINE,
+                 f"Broker: {st['broker'].replace('_', ' ').title()}",
+                 f"Strategy: {strategy_label(st.get('strategy', 'auto'))}", ""]
+        for i, row in enumerate(rows, 1):
+            lines.append(f"{i}. {row['pair']} · {strategy_label(row['strategy'])} · {accuracy_text(row)}")
+        if not rows:
+            lines.append("No settled trades today for this selection. Choose pairs manually or use all pairs.")
+        buttons = []
+        if rows:
+            buttons.append([btn("✅ Select Recommended", "recuse", "success")])
+        buttons += [[btn("Manual Select Pairs", "fman", "primary")],
+                    [btn("Back", "recback", "danger")]]
+        await show(q, "\n".join(lines), InlineKeyboardMarkup(buttons))
+    elif data == "recuse":
+        rows = recommended_rows(st)
+        if not rows:
+            await show(q, step2_text(st), STEP2_MARKUP)
+            return
+        st["mode"] = "manual"
+        st["sel"] = {row["pair"] for row in rows}
+        st["page"] = 0
+        await show(q, manual_text(st), manual_markup(st))
+    elif data == "recback":
+        await show(q, step2_text(st), STEP2_MARKUP)
     elif data == "fman":                              # Manual -> picker
         st["mode"] = "manual"
         await show(q, manual_text(st), manual_markup(st))
@@ -2745,7 +2893,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(time|trend|reversal|pullback|breakout|pulse)|home|noop|topfalcons|performance|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(time|trend|reversal|pullback|breakout|pulse)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
