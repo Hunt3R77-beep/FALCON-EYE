@@ -182,13 +182,13 @@ def parse_header_meta(text: str) -> dict:
 
 def tally(sess: dict) -> dict:
     settled = [i for i in sess["items"] if i["status"] == "sent" and i.get("result")]
-    avoided = [i for i in settled if is_ignored(i) and i["result"] in ("LOSS", "LOSS_TIE")]
+    avoided = [i for i in settled if is_ignored(i) and i["result"] == "LOSS"]
     res = [i["result"] for i in settled if i not in avoided]
-    wins = res.count("WIN") + res.count("WIN1")
-    losses = res.count("LOSS") + res.count("LOSS_TIE")
+    wins = res.count("WIN") + res.count("WIN1") + res.count("DOJI") + res.count("TIE") + res.count("LOSS_TIE")
+    losses = res.count("LOSS")
     return {"done": len(settled), "total": sum(i["status"] == "sent" for i in sess["items"]), "avoids": len(avoided),
-            "wins": wins, "losses": losses, "direct": res.count("WIN"), "mtg": res.count("WIN1"),
-            "ties": res.count("TIE") + res.count("DOJI"), "nodata": res.count("NO DATA"),
+            "wins": wins, "losses": losses, "direct": res.count("WIN"), "mtg": res.count("WIN1") + res.count("LOSS_TIE"),
+            "ties": res.count("TIE") + res.count("DOJI") + res.count("LOSS_TIE"), "nodata": res.count("NO DATA"),
             "skipped": sum(i["status"] in ("missed", "failed", "cancelled") for i in sess["items"])}
 
 
@@ -197,8 +197,8 @@ def _rate(num: int, den: int) -> str:
 
 
 RESULT_LABEL = {"WIN": "✅ DIRECT WIN", "WIN1": "✅ MTG WIN · STEP 1", "LOSS": "❌ LOSS · BOTH STEPS",
-                "LOSS_TIE": "🟡 MTG TIE · REFUND ON STEP 1", "TIE": "💢 DOJI",
-                "DOJI": "💢 DOJI · NO MARTINGALE",
+                "LOSS_TIE": "💢✅ MTG DOJI WIN", "TIE": "💢✅ DOJI WIN",
+                "DOJI": "💢✅ DOJI WIN · NO MARTINGALE",
                 "NO DATA": "❓ RESULT UNAVAILABLE"}
 
 
@@ -227,10 +227,9 @@ def format_result(it: dict, sess: dict, mm_lines: list[str] | None = None) -> st
     is_mtg = result in ("WIN1", "LOSS", "LOSS_TIE")
     close_entry = entry + timedelta(minutes=2 if is_mtg else 1)
     title = "🏆 FALCON EYE RESULT"
-    sub = "💰 MTG WIN · STEP 1" if result == "WIN1" else (
-        "🟡 MTG TIE · STEP 1 REFUNDED" if result == "LOSS_TIE" else RESULT_LABEL.get(result, "❓ RESULT UNAVAILABLE"))
+    sub = "💰 MTG WIN · STEP 1" if result == "WIN1" else RESULT_LABEL.get(result, "❓ RESULT UNAVAILABLE")
     if is_ignored(it):
-        sub = (sub + " · IGNORE ⚠️") if result in ("WIN", "WIN1") else "⚠️ IGNORE · " + sub
+        sub = (sub + " · IGNORE ⚠️") if result in ("WIN", "WIN1", "DOJI", "TIE", "LOSS_TIE") else "⚠️ IGNORE · " + sub
     lines = [title, f"╔════════════════════════════╗", f"║  {icon}  {side}  {action}  ║",
              f"╚════════════════════════════╝", sub, signals.LINE,
              f"ASSET    {it['name'].upper()}", f"SIDE     {side} / {action}",
@@ -277,7 +276,7 @@ def format_report(sess: dict) -> str:
             continue
         tm = signals.feed_to_display(datetime.fromisoformat(i["entry"])).strftime("%H:%M")
         result = i.get("result") or "NO DATA"
-        icon = "⚠️ AVOID" if is_ignored(i) and result in ("LOSS", "LOSS_TIE") else icons.get(result, "❓")
+        icon = "⚠️ AVOID" if is_ignored(i) and result == "LOSS" else icons.get(result, "❓")
         lines.append(f"❐ M1 {i['name'].upper()} - {tm} - {i['side']}  {icon}")
     lines += [signals.LINE, f"🕊 {signals.BOT_NAME}"]
     return "\n".join(lines)

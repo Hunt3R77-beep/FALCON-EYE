@@ -183,7 +183,7 @@ def replay(a: dict) -> dict:
         for s in sorted(lst["signals"], key=lambda x: x["entry"]):
             r = s["result"]
             otc_low_payout = s.get("pair", "").lower().endswith("_otc") and s.get("payout", 0) < 80
-            if r == "AVOID" or (otc_low_payout and r not in ("WIN", "WIN1")):
+            if r == "AVOID" or (otc_low_payout and r not in ("WIN", "WIN1", "DOJI", "TIE", "LOSS_TIE")):
                 row["skipped"] += 1
                 continue
             if blocked:
@@ -213,14 +213,13 @@ def replay(a: dict) -> dict:
                 net, out, icon = round(s1 * p, 2), "W", "✅"
                 row["direct"] += 1
             elif r in ("TIE", "DOJI"):
-                net, out, icon = 0.0, "T", "💢" if r == "DOJI" else "➖"
+                # User-configured simulation rule: credit the entry payout as a win.
+                net, out, icon = round(s1 * p, 2), "W", "💢✅"
             else:                                   # entry candle lost -> martingale step
                 s2 = s2_plan
-                if r == "WIN1" and s2 > 0:
-                    net, out, icon = round(-s1 + s2 * p, 2), "W", "✅¹"
+                if r in ("WIN1", "LOSS_TIE") and s2 > 0:
+                    net, out, icon = round(-s1 + s2 * p, 2), "W", "💢✅¹" if r == "LOSS_TIE" else "✅¹"
                     row["mtg"] += 1
-                elif r == "LOSS_TIE" and s2 > 0:    # MTG refunded: only the entry stake is lost
-                    net, out, icon = round(-s1, 2), "L", "❌"
                 else:                               # lost both (or could not afford the MTG leg)
                     net, out, icon = round(-(s1 + s2), 2), "L", "❌"
             new_rec = max(0.0, round(rec - net, 2))  # a loss adds to the recovery amount, a win pays it down

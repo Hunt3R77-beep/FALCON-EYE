@@ -1476,8 +1476,8 @@ def list_label(l: dict) -> str:
 
 # ---------- checking (direct + 1 martingale step) ----------
 ACTIVE_RESULTS = ("PENDING", "NO DATA", "MTG_WAIT")
-ICONS = {"WIN": "✅", "WIN1": "✅¹", "LOSS": "❌", "LOSS_TIE": "DOJI 💢¹",
-         "TIE": "DOJI 💢", "DOJI": "DOJI 💢", "PENDING": "⏳",
+ICONS = {"WIN": "✅", "WIN1": "✅¹", "LOSS": "❌", "LOSS_TIE": "DOJI 💢✅¹",
+         "TIE": "DOJI 💢✅", "DOJI": "DOJI 💢✅", "PENDING": "⏳",
          "MTG_WAIT": "⏳¹", "NO DATA": "❓", "AVOID": "⚠️"}
 
 
@@ -1575,7 +1575,7 @@ async def check_signals(session, sigs: list[Signal], broker: str | None = None) 
 def is_avoided(s: Signal) -> bool:
     """Low payout OTC losses remain in Avoid. Wins count normally."""
     return s.result == "AVOID" or (s.pair.lower().endswith("_otc") and s.payout < 80
-                                   and s.result not in ("WIN", "WIN1"))
+                                   and s.result not in ("WIN", "WIN1", "DOJI", "TIE", "LOSS_TIE"))
 
 
 def net_units(s: Signal) -> float | None:
@@ -1583,7 +1583,7 @@ def net_units(s: Signal) -> float | None:
         return None
     p = s.payout / 100
     return {"WIN": p, "WIN1": -1 + MTG_MULT * p, "LOSS": -(1 + MTG_MULT),
-            "LOSS_TIE": -1.0, "TIE": 0.0, "DOJI": 0.0}.get(s.result)
+            "LOSS_TIE": -1 + MTG_MULT * p, "TIE": p, "DOJI": p}.get(s.result)
 
 
 def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | list = ()) -> str:
@@ -1595,9 +1595,9 @@ def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | l
     ws, we = feed_to_display(ws), feed_to_display(we)
 
     cnt = lambda *codes: sum(s.result in codes for s in sigs)
-    wins = sum(s.result in ("WIN", "WIN1") and not is_avoided(s) for s in sigs)
-    losses = sum(s.result in ("LOSS", "LOSS_TIE") and not is_avoided(s) for s in sigs)
-    pending, dojis, nodata = cnt("PENDING", "MTG_WAIT"), cnt("DOJI", "TIE"), cnt("NO DATA")
+    wins = sum(s.result in ("WIN", "WIN1", "DOJI", "TIE", "LOSS_TIE") and not is_avoided(s) for s in sigs)
+    losses = sum(s.result == "LOSS" and not is_avoided(s) for s in sigs)
+    pending, dojis, nodata = cnt("PENDING", "MTG_WAIT"), cnt("DOJI", "TIE", "LOSS_TIE"), cnt("NO DATA")
     avoids = sum(is_avoided(s) for s in sigs)
     totals = f"Total: {len(sigs)}  |  Wins: {wins}  |  Losses: {losses}"
     if avoids:
@@ -1640,8 +1640,8 @@ def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | l
     if settled and SHOW_STATS:
         direct = sum(s.result == "WIN" and not is_avoided(s) for s in sigs)
         mtg_w = sum(s.result == "WIN1" and not is_avoided(s) for s in sigs)
-        settled_losses = sum(s.result in ("LOSS", "LOSS_TIE") and not is_avoided(s) for s in sigs)
-        lines.append(f"Direct wins {direct} · MTG1 wins {mtg_w} · lost both {settled_losses}")
+        settled_losses = sum(s.result == "LOSS" and not is_avoided(s) for s in sigs)
+        lines.append(f"Direct wins {direct} · MTG1 wins {mtg_w} · Doji wins {dojis} · losses {settled_losses}")
         lines.append(f"Win rate: {wins / len(settled) * 100:.0f}% with MTG1 · "
                      f"{direct / len(settled) * 100:.0f}% direct only")
         net = sum(net_units(s) for s in sigs if net_units(s) is not None)
@@ -1669,11 +1669,11 @@ def format_session_report(meta: dict | None, sigs: list[Signal]) -> str:
     start = datetime.fromisoformat(entries[0].entry)
     end = datetime.fromisoformat(entries[-1].entry) + timedelta(minutes=1)
     eligible = lambda s: not is_avoided(s)
-    wins = sum(s.result in ("WIN", "WIN1") and eligible(s) for s in entries)
-    losses = sum(s.result in ("LOSS", "LOSS_TIE") and eligible(s) for s in entries)
+    wins = sum(s.result in ("WIN", "WIN1", "DOJI", "TIE", "LOSS_TIE") and eligible(s) for s in entries)
+    losses = sum(s.result == "LOSS" and eligible(s) for s in entries)
     direct = sum(s.result == "WIN" and eligible(s) for s in entries)
     mtg = sum(s.result == "WIN1" and eligible(s) for s in entries)
-    dojis = sum(s.result in ("DOJI", "TIE") and eligible(s) for s in entries)
+    dojis = sum(s.result in ("DOJI", "TIE", "LOSS_TIE") and eligible(s) for s in entries)
     avoids = sum(is_avoided(s) for s in entries)
     settled = wins + losses
     brokers = {s.broker for s in entries}
