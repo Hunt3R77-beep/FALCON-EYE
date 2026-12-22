@@ -84,7 +84,8 @@ def sync(uid: int, list_id: int, meta: dict | None, sigs: list) -> None:
         "origin": (meta or {}).get("origin"),
         "created": (meta or {}).get("created") or signals.now_feed().isoformat(),
         "signals": [{"name": s.name or s.pair, "pair": s.pair, "side": s.side, "entry": s.entry,
-                     "broker": getattr(s, "broker", "quotex"), "payout": s.payout, "result": s.result} for s in sigs],
+                     "broker": getattr(s, "broker", "quotex"), "strategy": s.strategy,
+                     "payout": s.payout, "result": s.result} for s in sigs],
     }
     _put(uid, a)
 

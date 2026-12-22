@@ -28,6 +28,7 @@ import accounts  # noqa: E402
 import backtest  # noqa: E402
 import chart  # noqa: E402
 import live  # noqa: E402
+import monitor  # noqa: E402
 import pnl  # noqa: E402
 import signals  # noqa: E402
 import storage  # noqa: E402
@@ -285,7 +286,7 @@ def summary_markup(chat_id: int) -> InlineKeyboardMarkup:
     n = len(signals.list_saved(chat_id))
     return InlineKeyboardMarkup([
         [btn("Refresh Results", "refresh", "primary")],
-        [btn("Scan Current Supertrend", "checker:supertrend", "primary")],
+        [btn("⚙️ Direction Scan Settings", "cf:menu", "primary")],
         [btn("Change Broker / Paste List", "checker:broker", "primary")],
         [btn(f"All Saved Lists ({n})", "saved", "primary")],
         [btn("💰 PNL Info", "pnl:list", "success")],
@@ -330,6 +331,7 @@ ASSET_MARKUP = InlineKeyboardMarkup([
     [btn("Back to Market", "assetback", "danger")],
 ])
 STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
+    [btn("🤖 Auto AI · All Strategies", "strat:auto", "success")],
     [btn("🕒 Time of Day", "strat:time", "primary"), btn("📈 Trend", "strat:trend", "primary")],
     [btn("Trend Reversal", "strat:reversal", "primary")],
     [btn("↩️ Trend Pullback", "strat:pullback", "primary"), btn("🚀 Breakout Retest", "strat:breakout", "primary")],
@@ -958,10 +960,47 @@ async def performance_view(q, user, session) -> None:
     lines += [LINE, "Based on checked signal history and demo PNL settings."]
     markup = InlineKeyboardMarkup([
         [btn("🔄 Refresh", "performance", "success"), btn("💰 PNL Details", "pnl", "primary")],
+        [btn("📈 Strategy Performance Monitor", "mon:both:14:all", "primary")],
         [btn("📚 Balance by List", "pnl:lists", "primary")],
         [btn("Back to Home", "home", "danger")],
     ])
     await show(q, ("\n".join(lines) + note)[:4090], markup)
+
+
+async def monitor_view(q, broker="both", days=14, strategy="all"):
+    records = monitor.records(days)
+    brokers = ("quotex", "pocket_option") if broker == "both" else (broker,)
+    lines = [f"📈 STRATEGY PERFORMANCE · {days} DAYS", LINE,
+             "Recorded outcomes · flat 1-unit entry · "
+             f"{pnl.MULT:g}x MTG", ""]
+    buttons = []
+    for b in brokers:
+        subset = [r for r in records if r["broker"] == b]
+        strategies = sorted({r["strategy"] for r in subset})
+        if strategy != "all":
+            subset = [r for r in subset if r["strategy"] == strategy]
+        stats = monitor.summarize(subset, pnl.MULT)
+        lines += [b.replace("_", " ").upper() + (f" · {strategy.upper()}" if strategy != "all" else ""),
+                  *monitor.describe(stats)]
+        if broker != "both" and strategy == "all" and strategies:
+            lines += ["", "Strategies"]
+            for name in strategies:
+                s = monitor.summarize([r for r in subset if r["strategy"] == name], pnl.MULT)
+                lines.append(f"{name.upper()} · {monitor.rate(s['direct'] + s['mtg'], s['decided'])} "
+                             f"({s['direct'] + s['mtg']}W / {s['losses'] + s['mtg_doji']}L)")
+                buttons.append([btn(name.replace("_", " ").title(), f"mon:{b}:{days}:{name}", "primary")])
+        lines.append("")
+    lines += ["Entry dojis refund the stake. An MTG doji refunds that leg only.",
+              "PNL is modeled from recorded payouts. Results without a payout are excluded.",
+              "Pre-entry rate uses generated lists timestamped before entry."]
+    buttons += [[btn("Quotex", f"mon:quotex:{days}:all", "primary"),
+                 btn("Pocket Option", f"mon:pocket_option:{days}:all", "primary")],
+                [btn(f"{n} days", f"mon:{broker}:{n}:all", "success" if n == days else "primary")
+                 for n in (7, 14, 30)],
+                [btn("Both Brokers", f"mon:both:{days}:all", "primary"),
+                 btn("🔄 Refresh", f"mon:{broker}:{days}:{strategy}", "success")],
+                [btn("Back to Performance", "performance", "danger")]]
+    await show(q, "\n".join(lines)[:4090], InlineKeyboardMarkup(buttons))
 
 
 def top_falcons_text() -> str:
@@ -1944,6 +1983,10 @@ def watch_checker(application, chat_id: int, uid: int, list_id: int, messages: l
 
     async def monitor():
         current_messages = list(messages)
+        def fingerprint(items):
+            return [(s.entry, s.side, s.result, s.payout) for s in items]
+        _, initial = signals.load_active(chat_id)
+        displayed = fingerprint(initial)
         try:
             while True:
                 await asyncio.sleep(15)
@@ -1956,13 +1999,15 @@ def watch_checker(application, chat_id: int, uid: int, list_id: int, messages: l
                        and now < datetime.fromisoformat(s.entry) + timedelta(minutes=30)]
                 future = any(s.result in signals.ACTIVE_RESULTS
                              and datetime.fromisoformat(s.entry) + timedelta(minutes=30) > now for s in sigs)
-                if not future:
+                external_change = fingerprint(sigs) != displayed
+                if not future and not external_change:
                     return
-                if not due:
+                if not due and not external_change:
                     continue
                 before = [(s.result, s.payout) for s in sigs]
                 try:
-                    await signals.check_signals(application.bot_data["session"], due)
+                    if due:
+                        await signals.check_signals(application.bot_data["session"], due)
                     active, latest = signals.load_active(chat_id)
                     if not active or active["id"] != list_id:
                         return
@@ -1973,7 +2018,7 @@ def watch_checker(application, chat_id: int, uid: int, list_id: int, messages: l
                         if match and s.result in signals.ACTIVE_RESULTS:
                             s.result, s.payout, s.broker = match.result, match.payout, match.broker
                     sigs = latest
-                    if before == [(s.result, s.payout) for s in sigs]:
+                    if not external_change and before == [(s.result, s.payout) for s in sigs]:
                         continue
                     signals.update_saved_list_by_id(chat_id, list_id, sigs)
                     extra = list(extra_lines or [])
@@ -1996,6 +2041,7 @@ def watch_checker(application, chat_id: int, uid: int, list_id: int, messages: l
                     for old in current_messages[len(parts):]:
                         await old.delete()
                     current_messages = current_messages[:len(parts)]
+                    displayed = fingerprint(sigs)
                 except BadRequest as exc:
                     if "message to edit not found" in str(exc).lower():
                         return
@@ -2043,7 +2089,7 @@ async def edit_summary(q, chat_id: int, session, application) -> None:
         await q.answer("No saved list yet.", show_alert=True)
         return
     try:
-        changes, _ = await sync_list_supertrend(session, chat_id, meta, sigs)
+        changes = []
         meta, sigs = signals.load_saved_list(chat_id, meta["id"])
         await signals.check_signals(session, sigs)
         signals.update_active(chat_id, sigs)
@@ -2130,46 +2176,91 @@ async def checker_pair_availability(session, sigs, broker):
         return ["PAIR AVAILABILITY: ⚠️ couldn't refresh market status"]
 
 
-async def sync_list_supertrend(session, chat_id, meta, sigs, cache=None):
-    """Align upcoming generated signals and persist direction changes for the checker."""
-    if not meta or meta.get("origin") != "bot_generated":
+def scan_settings(meta):
+    settings = (meta or {}).get("direction_scan") or {}
+    return bool(settings.get("supertrend")), bool(settings.get("pressure"))
+
+
+def direction_scan_menu(meta):
+    trend, pressure = scan_settings(meta)
+    text = ("⚙️ DIRECTION SCAN SETTINGS\n" + LINE +
+            f"\nAuto Supertrend: {'ON' if trend else 'OFF'}"
+            f"\nAuto candle pressure: {'ON' if pressure else 'OFF'}\n\n"
+            "Auto scans run every 60 seconds for this list. Manual scans work even when auto is off.\n"
+            "Pressure uses the previous closed candle's close position in its range (60% threshold).\n"
+            "When both are enabled, direction changes only when both agree.")
+    buttons = [
+        [btn(f"Auto Supertrend · {'ON' if trend else 'OFF'}", "cf:toggletrend", "success" if trend else "primary")],
+        [btn(f"Auto Pressure · {'ON' if pressure else 'OFF'}", "cf:togglepressure", "success" if pressure else "primary")],
+        [btn("Scan Supertrend", "cf:trend", "primary"), btn("Scan Pressure", "cf:pressure", "primary")],
+        [btn("Scan Both", "cf:both", "primary")],
+        [btn("Back to Checker", "cf:back", "danger")],
+    ]
+    return text, InlineKeyboardMarkup(buttons)
+
+
+async def read_direction_indicators(session, broker, pair):
+    try:
+        async with supertrend_scan_limit:
+            payload = await feed.api_get(session, "/candles", broker=broker, pair=pair, count=100)
+        frame = feed.parse_candles(payload, broker)
+        trend = signals.pulse_direction(frame, broker, include_forming=True)
+        pressure = None
+        if frame is not None and not frame.empty:
+            now = datetime.utcnow() + timedelta(hours=6 if broker == "pocket_option" else signals.FEED_UTC)
+            ends = frame.index + (pd.Timedelta(minutes=1) if signals.CANDLE_TIME_IS_OPEN else pd.Timedelta(0))
+            closed = frame.loc[ends <= now]
+            if not closed.empty:
+                candle = closed.iloc[-1]
+                span = float(candle["high"] - candle["low"])
+                if span > 0:
+                    buy = (float(candle["close"]) - float(candle["low"])) / span
+                    if 0 <= buy <= 1:
+                        pressure = "CALL" if buy >= 0.60 else "PUT" if buy <= 0.40 else "NEUTRAL"
+        return trend, pressure
+    except Exception:
+        log.exception("Direction scan failed for %s %s", broker, pair)
+        return None, None
+
+
+async def sync_list_supertrend(session, chat_id, meta, sigs, cache=None, mode=None):
+    """Scan only enabled indicators, or the explicitly requested manual mode."""
+    if not meta:
+        return [], []
+    trend_on, pressure_on = scan_settings(meta) if mode is None else (mode in ("trend", "both"), mode in ("pressure", "both"))
+    if not trend_on and not pressure_on:
         return [], []
     cache = {} if cache is None else cache
     keys = {(s.broker or "quotex", s.pair) for s in sigs
-            if s.strategy != "override" and s.result in ("PENDING", "NO DATA")
-            and datetime.fromisoformat(s.entry) > signals.now_feed()}
-    async def read(key):
-        broker, pair = key
-        try:
-            async with supertrend_scan_limit:
-                return await signals.live_pulse_direction(session, pair, broker, include_forming=True)
-        except Exception:
-            log.exception("Supertrend scan failed for %s %s", broker, pair)
-            return None
+            if s.result in ("PENDING", "NO DATA") and datetime.fromisoformat(s.entry) > signals.now_feed()}
     for key in keys:
         if key not in cache:
-            cache[key] = asyncio.create_task(read(key))
-    sides = {key: await cache[key] for key in keys}
+            cache[key] = asyncio.create_task(read_direction_indicators(session, *key))
+    readings = {key: await cache[key] for key in keys}
     latest, current = signals.load_saved_list(chat_id, meta["id"])
-    if not latest:
+    if not latest or (mode is None and scan_settings(latest) != (trend_on, pressure_on)):
         return [], []
     changes = []
     for signal in current:
-        if signal.strategy == "override" or signal.result not in ("PENDING", "NO DATA") or datetime.fromisoformat(signal.entry) <= signals.now_feed():
+        if signal.result not in ("PENDING", "NO DATA") or datetime.fromisoformat(signal.entry) <= signals.now_feed():
             continue
-        side = sides.get((signal.broker or "quotex", signal.pair))
-        if not side:
+        trend, pressure = readings.get((signal.broker or "quotex", signal.pair), (None, None))
+        votes = ([trend] if trend_on else []) + ([pressure] if pressure_on else [])
+        # Neutral, missing or conflicting readings leave the original direction intact.
+        if not votes or any(v not in ("CALL", "PUT") for v in votes) or len(set(votes)) != 1:
             continue
-        target = signals.supertrend_target(side, signal.strategy, signal.broker or "quotex")
+        target = signals.supertrend_target(votes[0], signal.strategy, signal.broker or "quotex")
         if signal.side != target:
             entry = signals.feed_to_display(datetime.fromisoformat(signal.entry)).strftime("%H:%M")
             stamp = signals.feed_to_display(signals.now_feed()).strftime("%m-%d %H:%M")
-            changes.append(f"{stamp} · {entry} · {signal.name or signal.pair} · {signal.side} → {target}")
+            source = "Supertrend + pressure" if trend_on and pressure_on else "Supertrend" if trend_on else "Pressure"
+            changes.append(f"{stamp} · {entry} · {signal.name or signal.pair} · {signal.side} → {target} ({source})")
             signal.side = target
     if changes:
         history = (latest.get("supertrend_changes", []) + changes)[-50:]
         signals.update_saved_list_by_id(chat_id, meta["id"], current, supertrend_changes=history)
-    errors = [pair for (_, pair), side in sides.items() if side is None]
+    errors = [pair for (_, pair), (trend, pressure) in readings.items()
+              if (trend_on and trend is None) or (pressure_on and pressure is None)]
     return changes, errors
 
 
@@ -2180,8 +2271,11 @@ async def scan_generated_supertrends(session, bot):
             if not str(raw_id).lstrip("-").isdigit():
                 continue
             chat_id = int(raw_id)
-            for meta in signals.list_saved(chat_id):
-                if meta.get("origin") != "bot_generated":
+            active, _ = signals.load_active(chat_id)
+            if not active or not any(scan_settings(active)):
+                continue
+            for meta in [active]:
+                if not any(scan_settings(meta)):
                     continue
                 sigs = [signals.Signal(**item) for item in meta.get("signals", [])]
                 changes, _ = await sync_list_supertrend(session, chat_id, meta, sigs, cache)
@@ -2196,7 +2290,7 @@ supertrend_scan_limit = asyncio.Semaphore(feed.MAX_PARALLEL)
 
 def supertrend_change_lines(meta):
     changes = (meta or {}).get("supertrend_changes", [])
-    return ["SUPERTREND DIRECTION CHANGES", *changes[-10:]] if changes else []
+    return ["DIRECTION SCAN CHANGES", *changes[-10:]] if changes else []
 
 
 async def publish_supertrend_changes(bot, chat_id: int, list_id: int):
@@ -2334,6 +2428,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         ]))
     elif data == "performance":
         await performance_view(q, user, session)
+    elif data.startswith("mon:"):
+        _, broker, days, strategy = data.split(":")
+        await monitor_view(q, broker, int(days), strategy)
     elif data == "chan":
         connected = bool(accounts.get(user.id).get("channel_id"))
         if connected:
@@ -2494,12 +2591,44 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await run_checker(q.message, chat_id, session, context.application, user.id)
     elif data == "checker:broker":
         await choose_checker_broker(q.message)
+    elif data.startswith("cf:"):
+        meta, sigs = signals.load_active(chat_id)
+        if not meta or not sigs:
+            await q.answer("Open a signal list first.", show_alert=True)
+            return
+        action = data.split(":", 1)[1]
+        if action in ("toggletrend", "togglepressure"):
+            trend, pressure = scan_settings(meta)
+            if action == "toggletrend":
+                trend = not trend
+            else:
+                pressure = not pressure
+            signals.update_list_fields(chat_id, meta["id"], direction_scan={"supertrend": trend, "pressure": pressure})
+            meta, _ = signals.load_active(chat_id)
+            text, markup = direction_scan_menu(meta)
+            await show(q, text, markup)
+        elif action == "menu":
+            text, markup = direction_scan_menu(meta)
+            await show(q, text, markup)
+        elif action == "back":
+            await show(q, signals.format_summary(meta, sigs), summary_markup(chat_id), parse_mode="HTML")
+            watch_checker(context.application, chat_id, user.id, meta["id"], [q.message])
+        elif action in ("trend", "pressure", "both"):
+            changes, errors = await sync_list_supertrend(session, chat_id, meta, sigs, mode=action)
+            meta, sigs = signals.load_active(chat_id)
+            text, markup = direction_scan_menu(meta)
+            text += f"\n\nManual scan · {len(changes)} direction change(s)."
+            if errors:
+                text += f"\nUnavailable readings: {len(errors)} pair(s)."
+            await show(q, text, markup)
+            if changes:
+                await publish_supertrend_changes(q.get_bot(), chat_id, meta["id"])
     elif data == "checker:supertrend":
         meta, sigs = signals.load_active(chat_id)
         if not sigs or not meta or meta.get("origin") != "bot_generated":
             await q.answer("Open a generated signal list first.", show_alert=True)
             return
-        changes, errors = await sync_list_supertrend(session, chat_id, meta, sigs)
+        changes, errors = await sync_list_supertrend(session, chat_id, meta, sigs, mode="trend")
         meta, sigs = signals.load_saved_list(chat_id, meta["id"])
         note = f"Supertrend refreshed · {len(changes)} pending direction(s) changed."
         if errors:
@@ -2609,7 +2738,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                    STEP_MARKET_MARKUP)
     elif data.startswith("strat:"):
         strategy = data.split(":", 1)[1]
-        if not st or strategy not in ("time", "trend", "reversal", "pullback", "breakout", "pulse", "override"):
+        if not st or strategy not in ("auto", "time", "trend", "reversal", "pullback", "breakout", "pulse", "override"):
             await q.answer("Unknown strategy", show_alert=True)
             return
         st["strategy"] = strategy
@@ -2996,7 +3125,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
