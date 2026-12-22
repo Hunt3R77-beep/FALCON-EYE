@@ -179,7 +179,6 @@ async def scan(context: ContextTypes.DEFAULT_TYPE) -> None:
     session = context.application.bot_data["session"]
     if accounts.maintenance_mode():
         return
-    await scan_generated_supertrends(session, context.bot)
     try:
         ok, reason = await feed.feed_healthy(session)
         if not ok:
@@ -1987,12 +1986,30 @@ def watch_checker(application, chat_id: int, uid: int, list_id: int, messages: l
             return [(s.entry, s.side, s.result, s.payout) for s in items]
         _, initial = signals.load_active(chat_id)
         displayed = fingerprint(initial)
+        last_scanned = None
         try:
             while True:
                 await asyncio.sleep(15)
                 meta, sigs = signals.load_active(chat_id)
                 if not meta or meta["id"] != list_id or not sigs:
                     return
+                upcoming = next_direction_signal(sigs)
+                key = (upcoming.entry, upcoming.pair, upcoming.strategy, upcoming.side) if upcoming else None
+                if any(scan_settings(meta)) and key and key != last_scanned:
+                    try:
+                        changes, _ = await sync_list_supertrend(application.bot_data["session"], chat_id, meta, sigs)
+                    except Exception:
+                        log.exception("Next-signal direction scan failed for chat %s", chat_id)
+                        changes = []
+                    meta, sigs = signals.load_active(chat_id)
+                    if not meta or meta["id"] != list_id:
+                        return
+                    upcoming = next_direction_signal(sigs)
+                    last_scanned = (upcoming.entry, upcoming.pair, upcoming.strategy, upcoming.side) if upcoming else None
+                    if changes:
+                        await publish_supertrend_changes(application.bot, chat_id, list_id)
+                elif not key:
+                    last_scanned = None
                 now = signals.now_feed()
                 due = [s for s in sigs if s.result in signals.ACTIVE_RESULTS
                        and datetime.fromisoformat(s.entry) + timedelta(seconds=60 + signals.SETTLE_SECONDS) <= now
@@ -2186,7 +2203,8 @@ def direction_scan_menu(meta):
     text = ("⚙️ DIRECTION SCAN SETTINGS\n" + LINE +
             f"\nAuto Supertrend: {'ON' if trend else 'OFF'}"
             f"\nAuto candle pressure: {'ON' if pressure else 'OFF'}\n\n"
-            "Auto scans run every 60 seconds for this list. Manual scans work even when auto is off.\n"
+            "Auto scans check only the next upcoming signal every 5 seconds, then move to the next entry.\n"
+            "Manual scans also check only the next signal and work when auto is off.\n"
             "Pressure uses the previous closed candle's close position in its range (60% threshold).\n"
             "When both are enabled, direction changes only when both agree.")
     buttons = [
@@ -2223,6 +2241,13 @@ async def read_direction_indicators(session, broker, pair):
         return None, None
 
 
+def next_direction_signal(sigs):
+    now = signals.now_feed()
+    upcoming = [s for s in sigs if s.result in ("PENDING", "NO DATA")
+                and datetime.fromisoformat(s.entry) > now]
+    return min(upcoming, key=lambda s: (s.entry, s.pair, s.strategy), default=None)
+
+
 async def sync_list_supertrend(session, chat_id, meta, sigs, cache=None, mode=None):
     """Scan only enabled indicators, or the explicitly requested manual mode."""
     if not meta:
@@ -2231,8 +2256,10 @@ async def sync_list_supertrend(session, chat_id, meta, sigs, cache=None, mode=No
     if not trend_on and not pressure_on:
         return [], []
     cache = {} if cache is None else cache
-    keys = {(s.broker or "quotex", s.pair) for s in sigs
-            if s.result in ("PENDING", "NO DATA") and datetime.fromisoformat(s.entry) > signals.now_feed()}
+    upcoming = next_direction_signal(sigs)
+    if upcoming is None:
+        return [], []
+    keys = {(upcoming.broker or "quotex", upcoming.pair)}
     for key in keys:
         if key not in cache:
             cache[key] = asyncio.create_task(read_direction_indicators(session, *key))
@@ -2242,6 +2269,8 @@ async def sync_list_supertrend(session, chat_id, meta, sigs, cache=None, mode=No
         return [], []
     changes = []
     for signal in current:
+        if (signal.entry, signal.pair, signal.strategy, signal.side) != (upcoming.entry, upcoming.pair, upcoming.strategy, upcoming.side):
+            continue
         if signal.result not in ("PENDING", "NO DATA") or datetime.fromisoformat(signal.entry) <= signals.now_feed():
             continue
         trend, pressure = readings.get((signal.broker or "quotex", signal.pair), (None, None))
@@ -2262,6 +2291,11 @@ async def sync_list_supertrend(session, chat_id, meta, sigs, cache=None, mode=No
     errors = [pair for (_, pair), (trend, pressure) in readings.items()
               if (trend_on and trend is None) or (pressure_on and pressure is None)]
     return changes, errors
+
+
+async def direction_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not accounts.maintenance_mode():
+        await scan_generated_supertrends(context.application.bot_data["session"], context.bot)
 
 
 async def scan_generated_supertrends(session, bot):
@@ -3130,6 +3164,8 @@ def main() -> None:
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
     app.job_queue.run_repeating(scan, interval=60, first=first)
+    app.job_queue.run_repeating(direction_scan_job, interval=5, first=5,
+                                name="direction-scan", job_kwargs={"max_instances": 1, "coalesce": True})
     log.info("Bot started")
     app.run_polling()
 
