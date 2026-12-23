@@ -25,7 +25,11 @@ load_dotenv()
 import feed  # noqa: E402  (after load_dotenv so env settings apply)
 import accounts  # noqa: E402
 import backtest  # noqa: E402
-import signal_card as chart  # noqa: E402  (new Falcon Eye signal/result card images)
+try:                                                    # new Falcon Eye card images; fall back to the old renderer
+    import signal_card as chart  # noqa: E402
+except Exception as _e:  # missing matplotlib/numpy, syntax problem, etc.
+    logging.getLogger("bot").warning("signal_card unavailable (%s); using chart.py", _e)
+    import chart  # noqa: E402
 import live  # noqa: E402
 import pnl  # noqa: E402
 import signals  # noqa: E402
