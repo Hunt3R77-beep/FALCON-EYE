@@ -9,7 +9,7 @@ import pandas as pd
 log = logging.getLogger("feed")
 
 BASE = os.getenv("API_BASE", "https://qxcandledata.mughalapi.online/api/v1")
-PO_BASE = os.getenv("PO_API_BASE", "https://podata.mughalapi.online/api/v1")
+PO_BASE = os.getenv("PO_API_BASE", "https://mughalpoapinew.up.railway.app/api/v1")
 MAX_PARALLEL = int(os.getenv("MAX_PARALLEL", "6"))   # docs advise 5-8
 CANDLES_PER_REQUEST = int(os.getenv("CANDLES_PER_REQUEST", "60"))
 FEED_UTC_OFFSET = float(os.getenv("FEED_UTC_OFFSET", "6"))   # API default timezone is UTC+6
