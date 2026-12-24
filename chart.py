@@ -297,3 +297,5 @@ def render_signal_chart(df: pd.DataFrame, item: dict, session: dict, result: boo
     image.save(output, format="PNG", optimize=True, dpi=(192, 192))
     output.seek(0)
     return output
+
+from card import render_signal_chart  # new Falcon Eye card
