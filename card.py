@@ -16,6 +16,11 @@ def font(size, bold=True):
 def render_signal_chart(df, item, session=None, result=False):
     entry = datetime.fromisoformat(item["entry"])
     first = pd.Timestamp(entry) + pd.Timedelta(minutes=0 if signals.CANDLE_TIME_IS_OPEN else 1)
+    po = item.get("broker") == "pocket_option"
+    # (up, down, background, panel, grid, muted, brand)
+    UP, DOWN, BG, PANEL, GRID, MUTED, BRAND = (
+        ("#2ee6d6", "#ff7a59", "#120a1f", "#1f1433", "#372654", "#a996c9", "#a970ff") if po else
+        ("#1fd1a0", "#f0556a", "#080b14", "#121827", "#222b3f", "#8793ad", "#3d8bff"))
     side = str(item["side"]).upper()
     want = 1 if side == "CALL" else -1
     label, used = side, 0
@@ -41,16 +46,16 @@ def render_signal_chart(df, item, session=None, result=False):
     im = Image.new("RGB", (1080, 1350), BG)
     d = ImageDraw.Draw(im)
     for row in range(420):
-        k = (1 - row / 420) * 0.16
-        rgb = tuple(int(int(BG[i:i+2], 16) * (1-k) + int(accent[i:i+2], 16) * k) for i in (1, 3, 5))
+        k = (1 - row / 420) * 0.22
+        rgb = tuple(int(int(BG[i:i+2], 16) * (1-k) + int(BRAND[i:i+2], 16) * k) for i in (1, 3, 5))
         d.line((0, row, 1080, row), fill=rgb)
     def text(x, y, s, size, fill=TEXT, anchor="lm", bold=True):
         d.text((x, y), s, font=font(size, bold), fill=fill, anchor=anchor)
     broker = "POCKET OPTION" if item.get("broker") == "pocket_option" else "QUOTEX"
-    d.rounded_rectangle((32, 28, 96, 92), 18, fill=accent); text(64, 60, "FE", 28, BG, "mm")
+    d.rounded_rectangle((32, 28, 96, 92), 32 if po else 18, fill=BRAND); text(64, 60, "FE", 28, BG, "mm")
     text(114, 46, "FALCON EYE", 32); text(114, 80, f"SIGNALS FOR {broker}", 18, MUTED, bold=False)
-    d.rounded_rectangle((904, 36, 1048, 84), 24, fill=PANEL, outline=GRID, width=2); text(976, 60, "1 MIN", 21, anchor="mm")
-    d.rounded_rectangle((32, 116, 1048, 344), 28, fill=PANEL, outline=GRID, width=2)
+    d.rounded_rectangle((904, 36, 1048, 84), 24, fill=PANEL, outline=BRAND, width=2); text(976, 60, "1 MIN", 21, anchor="mm")
+    d.rounded_rectangle((32, 116, 1048, 344), 28, fill=PANEL, outline=BRAND, width=2)
     text(62, 156, str(item.get("name") or item.get("pair")), 30)
     shown = signals.feed_to_display(entry)
     when = f"{shown:%H:%M}" + (f" → {shown + timedelta(minutes=used or 1):%H:%M}" if result else "")
@@ -88,7 +93,7 @@ def render_signal_chart(df, item, session=None, result=False):
     last = data.close.iloc[-1]
     for x in range(45, 915, 18):
         d.line((x, y(last), x + 9, y(last)), fill=MUTED)
-    d.rounded_rectangle((922, y(last) - 20, 1052, y(last) + 20), 8, fill="#2e8ff0"); text(987, y(last), f"{last:.5f}", 20, anchor="mm")
+    d.rounded_rectangle((922, y(last) - 20, 1052, y(last) + 20), 8, fill=BRAND); text(987, y(last), f"{last:.5f}", 20, anchor="mm")
     def tag(i, high, low, words, color, below):
         x = 45 + step * (i + .5)
         width = font(18).getlength(words) + 26

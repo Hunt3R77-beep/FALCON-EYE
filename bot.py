@@ -1171,6 +1171,43 @@ def live_preview_text(sigs: list, channel_title: str) -> tuple[str, int]:
     return "\n".join(lines)[:3900], len(ok)
 
 
+def live_scan_row(pv: dict) -> list:
+    """Trend / Pressure switches for the list just pasted (this live session only)."""
+    scan = pv.setdefault("scan", {"supertrend": False, "pressure": False})
+    return [btn(f"{label} · {'ON' if scan[key] else 'OFF'}", f"lv:{key}", "success" if scan[key] else "primary")
+            for key, label in (("supertrend", "📈 Trend"), ("pressure", "📊 Pressure"))]
+
+
+def live_preview_markup(pv: dict, n_ok: int) -> InlineKeyboardMarkup:
+    mode = pv.get("message_mode")
+    rows = [[btn(f"▶️ Start Live ({n_ok})", "livego", "success")]] if mode and n_ok else []
+    rows += [live_scan_row(pv),
+             [btn("🖼 Chart image", "livemode:chart", "primary"), btn("📝 Text only", "livemode:text", "primary")],
+             [btn("Cancel", "livecancel", "danger")]]
+    return InlineKeyboardMarkup(rows)
+
+
+def live_preview_full(pv: dict, channel: str) -> tuple[str, int]:
+    text, n_ok = live_preview_text(pv["sigs"], channel)
+    mode = {"chart": "Chart image", "text": "Text only"}.get(pv.get("message_mode"), "choose below")
+    return (f"{text}\n\n✉️ Message mode: {mode}\n"
+            "Trend / Pressure may flip a direction just before posting. Both ON = both must agree."), n_ok
+
+
+async def apply_live_scan(session, it: dict, scan: dict) -> str | None:
+    """New side for a live item, or None to keep the pasted one."""
+    trend_on, pressure_on = bool(scan.get("supertrend")), bool(scan.get("pressure"))
+    if not trend_on and not pressure_on:
+        return None
+    broker = it.get("broker") or "quotex"
+    trend, pressure = await read_direction_indicators(session, broker, it["pair"])
+    votes = ([trend] if trend_on else []) + ([pressure] if pressure_on else [])
+    if any(v not in ("CALL", "PUT") for v in votes) or len(set(votes)) != 1:
+        return None
+    target = signals.supertrend_target(votes[0], it.get("strategy"), broker)
+    return target if target != it["side"].upper() else None
+
+
 def matching_generated_list(user_id: int, sigs: list) -> dict | None:
     """Find a saved generated list containing the live-session signals, to avoid double-counting PNL."""
     keys = {(s.pair, s.entry, s.side.upper()) for s in sigs}
@@ -1270,6 +1307,12 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:
             # Keep the already scheduled direction if the latest feed check fails.
             log.exception("Pulse Supertrend refresh failed before live post for session %s signal %s", sid, idx)
+    scan = (sess.get("meta") or {}).get("direction_scan") or {}
+    new_side = await apply_live_scan(context.application.bot_data["session"], it, scan)
+    if new_side:
+        log.info("Live scan changed %s %s -> %s", it["pair"], it["side"], new_side)
+        it["side"] = new_side
+        live.update_item(sid, idx, side=new_side)
     if live.classify_entry(it["entry"], signals.now_feed()) == "missed":
         live.set_status(sid, idx, "missed")          # too late to be useful (e.g. bot was down)
     else:
@@ -2556,21 +2599,20 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif data == "livecancel":
         live_preview.pop(chat_id, None)
         await show(q, dash(user), menu_for(user.id), parse_mode="HTML")
-    elif data.startswith("livemode:"):
-        mode = data.split(":", 1)[1]
+    elif data.startswith("livemode:") or data.startswith("lv:"):
+        kind, value = data.split(":", 1)
         pv = live_preview.get(chat_id)
-        if mode not in ("chart", "text") or not pv:
-            await show(q, "Paste a signal list first to choose its message mode.", BACK_HOME)
+        if not pv:
+            await show(q, "Paste a signal list first.", BACK_HOME)
         else:
-            pv["message_mode"] = mode
+            if kind == "livemode" and value in ("chart", "text"):
+                pv["message_mode"] = value
+            elif kind == "lv" and value in ("supertrend", "pressure"):
+                scan = pv.setdefault("scan", {"supertrend": False, "pressure": False})
+                scan[value] = not scan[value]
             channel = accounts.get(user.id).get("channel_title") or "your channel"
-            preview, n_ok = live_preview_text(pv["sigs"], channel)
-            mode_label = "Chart image" if mode == "chart" else "Text only"
-            rows = ([[btn(f"▶️ Start Live ({n_ok})", "livego", "success")]] if n_ok else []) + [
-                [btn("Chart image", "livemode:chart", "primary"), btn("Text only", "livemode:text", "primary")],
-                [btn("Cancel", "livecancel", "danger")],
-            ]
-            await show(q, f"{preview}\n\n✉️ Message mode: {mode_label}", InlineKeyboardMarkup(rows))
+            text, n_ok = live_preview_full(pv, channel)
+            await show(q, text, live_preview_markup(pv, n_ok))
     elif data == "livego":
         pv, acct = live_preview.get(chat_id), accounts.get(user.id)
         sigs = pv["sigs"] if pv else None
@@ -2587,6 +2629,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 return
             session_meta = dict(pv["meta"])
             session_meta["message_mode"] = pv["message_mode"]
+            session_meta["direction_scan"] = dict(pv.get("scan") or {})
             source_list = matching_generated_list(user.id, ok)
             if source_list:
                 session_meta["pnl_source_list_uid"] = source_list["list_uid"]
@@ -2980,12 +3023,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         live_wait.discard(chat_id)
         live_preview[chat_id] = {"sigs": sigs, "meta": live.parse_header_meta(text_in), "message_mode": None}
-        text, _ = live_preview_text(sigs, acct.get("channel_title") or str(acct.get("channel_id")))
-        rows = [[btn("🖼 Chart image mode", "livemode:chart", "primary"),
-                 btn("📝 Text only mode", "livemode:text", "primary")],
-                [btn("Cancel", "livecancel", "danger")]]
-        await update.message.reply_text(f"{text}\n\nChoose how this session's signal and result messages should be sent:",
-                                        reply_markup=InlineKeyboardMarkup(rows))
+        pv = live_preview[chat_id]
+        text, n_ok = live_preview_full(pv, acct.get("channel_title") or str(acct.get("channel_id")))
+        await update.message.reply_text(text, reply_markup=live_preview_markup(pv, n_ok))
         return
     st = flow.get(chat_id)
     if st and st.get("await_window"):
@@ -3159,7 +3199,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|lv:(supertrend|pressure)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
