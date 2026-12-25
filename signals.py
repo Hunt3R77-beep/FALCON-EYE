@@ -893,8 +893,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                           min_conf: float | None = None, minutes: int | None = None, window=None,
                           min_payout: float | None = None, broker: str = "quotex",
                           strategy_mode: str = "auto", list_limit: int | None = None,
-                          history_days_limit: int | None = None, pulse_manual: bool | None = None,
-                          all_candidates: bool = False):
+                          history_days_limit: int | None = None, pulse_manual: bool | None = None):
     """pairs=None -> Auto (all eligible pairs, up to AUTO_MAX_PAIRS); otherwise only those pairs.
     Window: explicit (start, end) in FEED tz, else the next `minutes` (or `hours`) minutes."""
     hours = hours or FUTURE_HOURS
@@ -1115,7 +1114,7 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
                             pr, ts.isoformat(), strategy_side, payout=payouts[pr], name=names[pr], broker=broker,
                             model_score=vote[1] * 100, ta_votes=1, learner_n=learner_n,
                             learner_rate=(learner_wins + 1) / (learner_n + 2) * 100,
-                            strategy=selected_strategy, filter_rate=vote[0], oos_n=vote[2]))
+                            strategy=selected_strategy, filter_rate=vote[0]))
                     continue
                 ranked_sides = sorted(
                     sides.items(),
@@ -1172,8 +1171,6 @@ async def generate_future(session, hours: int | None = None, max_pairs: int | No
         if current is None or candidate_rank > current_rank:
             unique_candidates[key] = candidate
     cands = list(unique_candidates.values())
-    if all_candidates:   # live "strong pick": the caller applies its own ranking, no list spacing
-        return "", cands, None
     cands.sort(key=lambda s: (-s.ta_votes, -s.filter_rate, -s.learner_rate,
                               -s.learner_n, -s.model_score, s.entry, s.pair))
     chosen = []
