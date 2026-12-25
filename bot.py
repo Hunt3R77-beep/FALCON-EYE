@@ -11,6 +11,7 @@ import os
 import re
 import time
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import aiohttp
@@ -2400,7 +2401,9 @@ async def live_scan_progress(bot, sid, percent, detail):
 
 # Same generation method as the Future Signal list, each strategy evaluated on its own.
 LIVE_STRATEGIES = ("trend", "time", "pulse")
-LIVE_MIN_AGREE = 2          # "strong" = at least this many strategies on the same pair, minute and side
+LIVE_MIN_SCORE = 80         # Trend or Time of Day must have matched at least this % of past samples
+LIVE_MIN_SAMPLES = 5        # so that 1 of 1 cannot count as 100%
+_live_pool: dict[int, dict] = {}   # sid -> {pair: candidates}, filled one pair at a time
 STRONG_MIN_NOTICE = max(int(os.getenv("LIVE_STRONG_MIN_NOTICE", "20")), live.LATE_GRACE + 5)  # seconds
 _auto_scan_locks: dict[int, asyncio.Lock] = {}
 
@@ -2430,19 +2433,21 @@ async def final_checks(session, broker, pair):
     return trend, readings[0], readings[1]
 
 
-def rank_setups(candidates, payload_entry):
-    """Group by pair and side for one entry minute; best setup first."""
+def rank_setups(candidates, entry):
+    """Setups for one entry minute, highest historical match first (100% down to LIVE_MIN_SCORE)."""
     groups = {}
     for c in candidates:
-        if datetime.fromisoformat(c.entry) == payload_entry:
+        if datetime.fromisoformat(c.entry) == entry:
             groups.setdefault((c.pair, c.side), {})[c.strategy] = c
     ranked = []
     for votes in groups.values():
-        history = [votes[n] for n in ("trend", "time") if n in votes]
-        if len(votes) < LIVE_MIN_AGREE or not history:
+        # Pulse's 100 is a fixed number, not a measured match, so it cannot qualify a setup alone.
+        history = [votes[n] for n in ("trend", "time") if n in votes
+                   and votes[n].model_score >= LIVE_MIN_SCORE and votes[n].oos_n >= LIVE_MIN_SAMPLES]
+        if not history:
             continue
-        best = max(history, key=lambda c: (c.model_score, c.oos_n))   # pulse's fixed 100 never ranks
-        score = (len(votes), sum(c.model_score for c in history) / len(history), best.oos_n, best.payout)
+        best = max(history, key=lambda c: (c.model_score, c.oos_n))
+        score = (best.model_score, best.oos_n, len(votes), best.payout)
         ranked.append((score, best, [n.upper() for n in LIVE_STRATEGIES if n in votes]))
     ranked.sort(key=lambda r: r[0], reverse=True)
     return ranked
@@ -2472,9 +2477,46 @@ async def auto_live_session_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         await _auto_live_scan(context, sid)
 
 
+async def send_best_setup(context, sid, pool, checked) -> bool:
+    """Try remembered setups for the next candle, highest first. True once the scan should stop."""
+    session = context.application.bot_data["session"]
+    entry = next_entry_minute(signals.now_feed())
+    everything = [c for candidates in pool.values() for c in candidates]
+    for _, best, names in rank_setups(everything, entry):
+        if (best.pair, entry) in checked:
+            continue
+        checked.add((best.pair, entry))
+        try:
+            trend, previous, running = await final_checks(session, live.get(sid)["meta"]["broker"], best.pair)
+        except Exception as exc:
+            log.warning("Final check failed for %s: %r", best.pair, exc)
+            continue
+        # all three live readings must give the same direction
+        if trend not in ("CALL", "PUT") or not trend == previous == running:
+            continue
+        if entry < signals.now_feed() + timedelta(seconds=live.LATE_GRACE):
+            return False
+        current = live.get(sid)
+        if not current or current["meta"].get("stopped") or has_open_signal(current):
+            return True
+        if any((i["pair"], i["entry"]) == (best.pair, best.entry) for i in current["items"]):
+            continue
+        chosen = replace(best, side=trend)   # keep the remembered setup unchanged
+        for idx in live.append_signals(sid, [chosen]):
+            live.update_item(sid, idx, setup="+".join(names), flipped=best.side != trend,
+                             history_n=best.oos_n,
+                             post_at=signals.now_feed().isoformat())   # post now, never hold it
+            schedule_live(context.application, sid, idx)
+        await live_scan_progress(context.bot, sid, 100,
+                                 f"{best.pair} · Signal sent. Waiting for its result.")
+        return True
+    return False
+
+
 async def _auto_live_scan(context, sid) -> None:
     sess = live.get(sid)
     if not sess or sess.get("meta", {}).get("stopped"):
+        _live_pool.pop(sid, None)
         context.job.schedule_removal()
         return
     if has_open_signal(sess):
@@ -2489,47 +2531,40 @@ async def _auto_live_scan(context, sid) -> None:
         if not pairs:
             await live_scan_progress(context.bot, sid, 100, "No open pair meets the payout filter. Retrying.")
             return
-
-        async def progress(done, total, pair, found):
-            if done % 5 == 0 or done == total:   # keep Telegram edits infrequent
-                await live_scan_progress(context.bot, sid, 10 + int(75 * done / total),
-                                         f"Scanning all pairs · {done}/{total}")
-
-        start = next_entry_minute(signals.now_feed())
-        _, candidates, _ = await asyncio.wait_for(signals.generate_future(
-            session, pairs=pairs, broker=broker, min_payout=meta["min_payout"],
-            strategy_mode=LIVE_STRATEGIES, window=(start, start + timedelta(minutes=4)),
-            progress=progress, all_candidates=True), timeout=180)
-        # chosen AFTER the scan, so it is always the candle about to open
-        entry = next_entry_minute(signals.now_feed())
-        for score, best, names in rank_setups(candidates, entry):
-            try:
-                trend, previous, running = await final_checks(session, broker, best.pair)
-            except Exception as exc:
-                log.warning("Final check failed for %s: %r", best.pair, exc)
-                continue
-            # strong only: all three live readings must give the same direction
-            if trend not in ("CALL", "PUT") or not trend == previous == running:
-                continue
-            if entry < signals.now_feed() + timedelta(seconds=live.LATE_GRACE):
-                break                            # too late to trade it; rescan
+        pool = _live_pool.setdefault(sid, {})
+        for closed in set(pool) - set(pairs):
+            del pool[closed]
+        checked = set()
+        if await send_best_setup(context, sid, pool, checked):
+            return
+        first = meta.get("cursor", 0)
+        for offset in range(len(pairs)):
             current = live.get(sid)
             if not current or current["meta"].get("stopped") or has_open_signal(current):
                 return
-            flipped = best.side != trend
-            best.side = trend
-            for idx in live.append_signals(sid, [best]):
-                live.update_item(sid, idx, setup="+".join(names), flipped=flipped,
-                                 history_n=best.oos_n,
-                                 post_at=signals.now_feed().isoformat())   # post now, never hold it
-                schedule_live(context.application, sid, idx)
-            await live_scan_progress(context.bot, sid, 100,
-                                     f"{best.pair} · Signal sent. Waiting for its result.")
-            return
-        await live_scan_progress(context.bot, sid, 100, "No strong setup for the next candle. Rescanning.")
-    except Exception:
+            number = (first + offset) % len(pairs)
+            pair = pairs[number]
+            live.update_session_meta(sid, cursor=first + offset + 1)   # resume here next time
+            await live_scan_progress(context.bot, sid, int(100 * number / len(pairs)),
+                                     f"Scanning {pair} · pair {number + 1}/{len(pairs)}")
+            try:                                 # one failing pair must not stop the scan
+                start = next_entry_minute(signals.now_feed())
+                _, candidates, _ = await asyncio.wait_for(signals.generate_future(
+                    session, pairs=[pair], broker=broker, min_payout=meta["min_payout"],
+                    strategy_mode=LIVE_STRATEGIES, window=(start, start + timedelta(minutes=45)),
+                    all_candidates=True), timeout=120)
+                pool[pair] = candidates
+            except Exception as exc:
+                log.warning("Live scan skipped %s: %r", pair, exc)
+                continue
+            if await send_best_setup(context, sid, pool, checked):
+                return
+        await live_scan_progress(context.bot, sid, 100,
+                                 f"Checked {len(pairs)} pairs · no {LIVE_MIN_SCORE}%+ setup passed. Starting again.")
+    except Exception as exc:
         log.exception("Auto live session scan failed for %s", sid)
-        await live_scan_progress(context.bot, sid, 100, "Scan failed. Retrying. Check the feed and bot logs.")
+        await live_scan_progress(context.bot, sid, 100,
+                                 f"Scan error: {type(exc).__name__}: {str(exc)[:150]}. Retrying.")
 
 
 async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
