@@ -244,6 +244,7 @@ def parse_grant_request(text: str) -> tuple[list[int], int | None] | None:
 
 def menu_for(uid: int) -> InlineKeyboardMarkup:
     rows = [
+        [btn("📡 Live Session", "lsess:start", "success")],
         [btn("🟢 Future Signals", "future", "success"), btn("🟣 Signal Checker", "checker", "primary")],
         [btn("📡 Future Live Signal", "live", "success")],
         [btn("🏆 Top Falcons", "topfalcons", "primary")],
@@ -1434,6 +1435,8 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 async def finish_check(tg_bot, sid: int) -> None:
     """When every signal is posted and resolved: send the session report (channel) and a short note (owner)."""
     sess = live.get(sid)
+    if sess and (sess.get("meta") or {}).get("auto_session") and not sess["meta"].get("stopped"):
+        return
     if not sess or sess.get("report_sent", True) or not live.session_complete(sid):
         return
     live.set_report_sent(sid)                        # first, so two jobs finishing together can't double-post
@@ -2298,6 +2301,138 @@ async def direction_scan_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         await scan_generated_supertrends(context.application.bot_data["session"], context.bot)
 
 
+live_session_setup = {}
+
+
+async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    user = update.effective_user
+    chat_id = q.message.chat_id
+    if not user or not accounts.has_access(user.id):
+        await q.answer("Subscription required.", show_alert=True)
+        return
+    acct = accounts.get(user.id)
+    if not acct.get("channel_id"):
+        await q.answer("Please connect the channel first using Connected Channel.", show_alert=True)
+        return
+    parts = q.data.split(":")
+    action = parts[1]
+    state = live_session_setup.setdefault(chat_id, {})
+    if action == "start":
+        state.clear()
+        await show(q, "📡 LIVE SESSION · Select broker", InlineKeyboardMarkup([
+            [btn("Quotex", "lsess:broker:quotex", "primary"), btn("Pocket Option", "lsess:broker:pocket_option", "success")],
+            [btn("Back to Home", "home", "danger")]]))
+    elif action == "broker":
+        state["broker"] = parts[2]
+        await show(q, "Select minimum payout", InlineKeyboardMarkup([
+            [btn(f"{p}%", f"lsess:pay:{p}", "primary") for p in (70, 75, 80, 90)],
+            [btn("Back", "lsess:start", "danger")]]))
+    elif action == "pay" and state.get("broker"):
+        state["min_payout"] = int(parts[2])
+        await show(q, "Select pair mode", InlineKeyboardMarkup([
+            [btn("Auto", "lsess:auto", "success"), btn("Back", "lsess:start", "danger")]]))
+    elif action == "auto" and "min_payout" in state:
+        await show(q, "Select strategy", InlineKeyboardMarkup([
+            [btn("🤖 Auto AI", "lsess:ai", "success")], [btn("Back", "lsess:start", "danger")]]))
+    elif action == "ai" and "min_payout" in state:
+        await show(q, "Select partial report interval", InlineKeyboardMarkup([
+            [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
+            [btn("Back", "lsess:auto", "danger")]]))
+    elif action == "report" and "min_payout" in state:
+        state["partial_minutes"] = int(parts[2])
+        await show(q, f"📡 Auto AI · {state['broker']} · minimum payout {state['min_payout']}%\n"
+                   f"Partial report every {state['partial_minutes']} minutes.",
+                   InlineKeyboardMarkup([[btn("Start Live Session", "lsess:go", "success")],
+                                         [btn("Back", "lsess:ai", "danger")]]))
+    elif action == "go" and "partial_minutes" in state:
+        if any((s.get("meta") or {}).get("auto_session") for s in live.active_sessions(user.id)):
+            await q.answer("An automatic live session is already running.", show_alert=True)
+            return
+        now = signals.now_feed().isoformat()
+        sid = live.create_session(user.id, acct["channel_id"], acct.get("channel_title") or "", [],
+                                  dict(state, auto_session=True, last_partial=now))
+        schedule_auto_live_session(context.application, sid)
+        state.clear()
+        await show(q, f"📡 Live Session #{sid} started. Auto AI scanning is active.",
+                   InlineKeyboardMarkup([[btn("⏹ Stop Live", f"livestop:{sid}", "danger")],
+                                         [btn("Back to Home", "home", "primary")]]))
+    else:
+        await q.answer("Please restart Live Session setup.", show_alert=True)
+
+
+async def auto_live_session_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    if accounts.maintenance_mode():
+        return
+    sid = context.job.data["sid"]
+    sess = live.get(sid)
+    if not sess or sess.get("meta", {}).get("stopped"):
+        context.job.schedule_removal()
+        return
+    meta = sess["meta"]
+    session = context.application.bot_data["session"]
+    try:
+        now = signals.now_feed()
+        markets_now = await feed.get_open_markets(session, meta["broker"])
+        eligible = signals.eligible_pairs(markets_now, "both", meta["min_payout"])
+        if eligible:
+            pair = eligible[meta.get("cursor", 0) % len(eligible)]["symbol"]
+            live.update_session_meta(sid, cursor=meta.get("cursor", 0) + 1)
+            start = now.replace(second=0, microsecond=0) + timedelta(minutes=2)
+            _, candidates, _ = await signals.generate_future(
+                session, pairs=[pair], broker=meta["broker"], min_payout=meta["min_payout"],
+                strategy_mode="auto", window=(start, start + timedelta(minutes=5)), list_limit=5)
+            trend, pressure = await read_direction_indicators(session, meta["broker"], pair)
+            candidates = [s for s in candidates if s.ta_votes >= 2 and s.side == trend == pressure]
+            candidates.sort(key=lambda s: (-s.ta_votes, -s.filter_rate, s.entry))
+            existing = live.get(sid)["items"]
+            last = max((datetime.fromisoformat(i["entry"]) for i in existing), default=None)
+            chosen = []
+            for s in candidates:
+                entry = datetime.fromisoformat(s.entry)
+                if last and abs((entry - last).total_seconds()) < 180:
+                    continue
+                if entry <= signals.now_feed() + timedelta(seconds=live.LEAD_SECONDS):
+                    continue
+                chosen.append(s)
+                break
+            for idx in live.append_signals(sid, chosen):
+                schedule_live(context.application, sid, idx)
+    except Exception:
+        log.exception("Auto live session scan failed for %s", sid)
+
+
+async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    for sess in live.active_sessions():
+        meta = sess.get("meta") or {}
+        if not meta.get("auto_session") or meta.get("stopped"):
+            continue
+        now = signals.now_feed()
+        if (now - datetime.fromisoformat(meta["last_partial"])).total_seconds() < meta["partial_minutes"] * 60:
+            continue
+        try:
+            report = live.format_report(sess) if sess["items"] else "No signals posted yet."
+            report = f"📊 PARTIAL LIVE SESSION · {meta['partial_minutes']} MIN\n" + report
+            destinations = [(sess["channel_id"], report[:4000])]
+            if AUTO_RESULTS_GROUP_ID is not None:
+                destinations.append((AUTO_RESULTS_GROUP_ID,
+                    f"👤 User {sess['user_id']} · Session {sess['id']}\n" + report[:3900]))
+            for destination, message in destinations:
+                try:
+                    await context.bot.send_message(destination, message)
+                except Exception:
+                    log.exception("Partial live report delivery failed for session %s", sess["id"])
+            live.update_session_meta(sess["id"], last_partial=now.isoformat())
+        except Exception:
+            log.exception("Partial live report failed for session %s", sess["id"])
+
+
+def schedule_auto_live_session(app, sid):
+    app.job_queue.run_repeating(auto_live_session_job, interval=60, first=1,
+                               data={"sid": sid}, name=f"autosession:{sid}",
+                               job_kwargs={"max_instances": 1, "coalesce": True})
+
+
 async def scan_generated_supertrends(session, bot):
     cache = {}
     try:
@@ -2611,6 +2746,10 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not sess or (sess["user_id"] != user.id and user.id not in accounts.ADMIN_IDS):
             await show(q, "Session not found.", BACK_HOME)
         else:
+            if (sess.get("meta") or {}).get("auto_session"):
+                live.update_session_meta(sid, stopped=True)
+                for job in context.application.job_queue.get_jobs_by_name(f"autosession:{sid}"):
+                    job.schedule_removal()
             names = [f"live:{sid}:{i}" for i, it in enumerate(sess["items"]) if it["status"] == "pending"]
             n = len(live.cancel(sid))
             for name in names:
@@ -3063,6 +3202,9 @@ async def post_init(app: Application) -> None:
     app.bot_data["session"] = aiohttp.ClientSession()
     asyncio.create_task(compress_candle_stores(), name="candle-store-compression")
     if app.job_queue:
+        for sess in live.active_sessions():
+            if (sess.get("meta") or {}).get("auto_session") and not sess["meta"].get("stopped"):
+                schedule_auto_live_session(app, sess["id"])
         if AUTO_RESULTS_GROUP_ID is not None:
             for chat_id, meta in signals.pending_group_results():
                 sigs = [signals.Signal(**item) for item in meta.get("signals", [])]
@@ -3159,6 +3301,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
+    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|broker:(quotex|pocket_option)|pay:(70|75|80|90)|auto|ai|report:(15|30|60)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
@@ -3166,6 +3309,8 @@ def main() -> None:
     app.job_queue.run_repeating(scan, interval=60, first=first)
     app.job_queue.run_repeating(direction_scan_job, interval=5, first=5,
                                 name="direction-scan", job_kwargs={"max_instances": 1, "coalesce": True})
+    app.job_queue.run_repeating(auto_live_partial_job, interval=60, first=60,
+                                name="auto-live-partial", job_kwargs={"max_instances": 1, "coalesce": True})
     log.info("Bot started")
     app.run_polling()
 

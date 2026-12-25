@@ -85,6 +85,32 @@ def update_item(sid: int, idx: int, **fields) -> None:
     _save(db)
 
 
+def update_session_meta(sid: int, **fields) -> None:
+    db = _load()
+    if str(sid) in db:
+        db[str(sid)].setdefault("meta", {}).update(fields)
+        _save(db)
+
+
+def append_signals(sid: int, sigs: list) -> list[int]:
+    db = _load()
+    sess = db.get(str(sid))
+    if not sess or sess.get("report_sent") or (sess.get("meta") or {}).get("stopped"):
+        return []
+    items, indexes = sess["items"], []
+    for s in sigs:
+        if any(i["entry"] == s.entry and i["pair"] == s.pair for i in items):
+            continue
+        indexes.append(len(items))
+        items.append(dict(pair=s.pair, name=s.name or s.pair, side=s.side, entry=s.entry,
+                          broker=s.broker, payout=s.payout, strategy=s.strategy,
+                          ta_votes=s.ta_votes, model_score=s.model_score,
+                          post_at=(datetime.fromisoformat(s.entry) - timedelta(seconds=LEAD_SECONDS)).isoformat(),
+                          status="pending", result=None))
+    _save(db)
+    return indexes
+
+
 def is_ignored(it: dict) -> bool:
     return bool(it.get("ignored", False))
 
