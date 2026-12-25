@@ -1430,6 +1430,11 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:
             pass
     await finish_check(context.bot, sid)
+    sess = live.get(sid)
+    meta = (sess or {}).get("meta") or {}
+    if meta.get("auto_session") and not meta.get("stopped"):
+        context.application.job_queue.run_once(auto_live_session_job, when=2, data={"sid": sid},
+                                               name=f"autosession-next:{sid}")
 
 
 async def finish_check(tg_bot, sid: int) -> None:
@@ -2393,77 +2398,103 @@ async def live_scan_progress(bot, sid, percent, detail):
         log.debug("Live scanner progress unavailable for %s", sid, exc_info=True)
 
 
+# "reversal" is left out: its score is the match rate of the OPPOSITE side. "pulse" is a fixed 100%, not a measurement.
+STRONG_STRATEGIES = ("time", "trend", "pullback", "breakout", "override")
+STRONG_MIN_SCORE = float(os.getenv("LIVE_STRONG_MIN_SCORE", "80"))   # historical match, percent
+STRONG_MIN_SAMPLES = int(os.getenv("LIVE_STRONG_MIN_SAMPLES", "5"))  # stops "1 of 1 = 100%"
+STRONG_MIN_NOTICE = max(int(os.getenv("LIVE_STRONG_MIN_NOTICE", "20")), live.LATE_GRACE + 5)  # seconds
+_auto_scan_locks: dict[int, asyncio.Lock] = {}
+
+
+def has_open_signal(sess) -> bool:
+    """A signal is open from the moment it is chosen until its result (including MTG) is recorded."""
+    return any(i["status"] == "pending" or (i["status"] == "sent" and not i.get("result"))
+               for i in sess["items"])
+
+
+def next_entry_minute(now):
+    """First candle open that still leaves enough time to place the trade."""
+    soonest = now + timedelta(seconds=STRONG_MIN_NOTICE)
+    floor = soonest.replace(second=0, microsecond=0)
+    return floor if floor == soonest else floor + timedelta(minutes=1)
+
+
 async def auto_live_session_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if accounts.maintenance_mode():
         return
     sid = context.job.data["sid"]
+    lock = _auto_scan_locks.setdefault(sid, asyncio.Lock())
+    if lock.locked():
+        return
+    async with lock:
+        await _auto_live_scan(context, sid)
+
+
+async def _auto_live_scan(context, sid) -> None:
     sess = live.get(sid)
     if not sess or sess.get("meta", {}).get("stopped"):
         context.job.schedule_removal()
         return
+    if has_open_signal(sess):
+        return                                   # wait for the current result first
     meta = sess["meta"]
     session = context.application.bot_data["session"]
     try:
-        await live_scan_progress(context.bot, sid, 10, "Checking open markets and minimum payout…")
-        now = signals.now_feed()
         markets_now = await feed.get_open_markets(session, meta["broker"])
-        eligible = signals.eligible_pairs(markets_now, "both", meta["min_payout"])
-        if eligible:
-          scan_started = time.monotonic()
-          for offset in range(len(eligible)):
+        eligible = [m for m in signals.eligible_pairs(markets_now, "both", meta["min_payout"])
+                    if not (m["symbol"].lower().endswith("_otc") and float(m.get("payout_percent") or 0) < 80)]
+        if not eligible:
+            await live_scan_progress(context.bot, sid, 100, "No open pair meets the payout filter. Retrying.")
+            return
+        scan_started = time.monotonic()
+        first = meta.get("cursor", 0)
+        for offset in range(len(eligible)):
             if time.monotonic() - scan_started > 90:
-                await live_scan_progress(context.bot, sid, 100,
-                    "Scan batch finished without a qualifying signal. Continuing with the next pairs on the next cycle.")
-                return
-            cursor = meta.get("cursor", 0) + offset
-            pair = eligible[cursor % len(eligible)]["symbol"]
-            live.update_session_meta(sid, cursor=cursor + 1)
+                return                           # the next cycle continues from the cursor
+            pair = eligible[(first + offset) % len(eligible)]["symbol"]
+            live.update_session_meta(sid, cursor=first + offset + 1)
             progress = 10 + int(85 * offset / len(eligible))
             await live_scan_progress(context.bot, sid, progress,
-                                     f"Scanning {pair} · pair {offset + 1}/{len(eligible)}")
-            trend, pressure = await read_direction_indicators(session, meta["broker"], pair)
-            await live_scan_progress(context.bot, sid, progress, f"{pair} · Trend {trend or 'unavailable'} · Pressure {pressure or 'unavailable'}")
-            if trend not in ("CALL", "PUT") or pressure != trend:
-                continue
-            current = live.get(sid)
-            if not current or current.get("meta", {}).get("stopped"):
-                return
-            start = now.replace(second=0, microsecond=0) + timedelta(minutes=2)
-            start = max(start, signals.now_feed().replace(second=0, microsecond=0) + timedelta(minutes=2))
+                                     f"Looking for a {STRONG_MIN_SCORE:.0f}%+ setup · {pair} "
+                                     f"({offset + 1}/{len(eligible)})")
             try:
+                trend, pressure = await read_direction_indicators(session, meta["broker"], pair)
+                if trend not in ("CALL", "PUT") or pressure != trend:
+                    continue
+                start = next_entry_minute(signals.now_feed())
                 _, candidates, _ = await asyncio.wait_for(signals.generate_future(
                     session, pairs=[pair], broker=meta["broker"], min_payout=meta["min_payout"],
-                    strategy_mode="auto", window=(start, start + timedelta(minutes=5)), list_limit=5), timeout=45)
-            except asyncio.TimeoutError:
+                    min_conf=STRONG_MIN_SCORE, strategy_mode=STRONG_STRATEGIES,
+                    window=(start, start + timedelta(minutes=2)), all_candidates=True), timeout=45)
+            except Exception as exc:
+                log.warning("Strong scan skipped %s: %r", pair, exc)
                 continue
-            await live_scan_progress(context.bot, sid, progress, f"{pair} · Checking strategy agreement…")
-            candidates = [s for s in candidates if s.ta_votes >= 2 and s.side == trend == pressure]
-            candidates.sort(key=lambda s: (-s.ta_votes, -s.filter_rate, s.entry))
-            existing = live.get(sid)["items"]
-            last = max((datetime.fromisoformat(i["entry"]) for i in existing), default=None)
-            chosen = []
-            for s in candidates:
-                entry = datetime.fromisoformat(s.entry)
-                if last and abs((entry - last).total_seconds()) < 180:
-                    continue
-                if entry <= signals.now_feed() + timedelta(seconds=live.LEAD_SECONDS):
-                    continue
-                chosen.append(s)
-                break
-            for idx in live.append_signals(sid, chosen):
-                schedule_live(context.application, sid, idx)
-            if chosen:
-                await live_scan_progress(context.bot, sid, 100, f"{pair} · Signal scheduled. Continuing scans.")
+            current = live.get(sid)
+            if not current or current["meta"].get("stopped") or has_open_signal(current):
                 return
-          await live_scan_progress(context.bot, sid, 100,
-              f"Scanned {len(eligible)} eligible pairs · No qualifying signal yet. Rescanning next cycle.")
-        else:
+            earliest = signals.now_feed() + timedelta(seconds=STRONG_MIN_NOTICE - 5)
+            latest = next_entry_minute(signals.now_feed())   # only the next usable candle
+            used = {(i["pair"], i["entry"]) for i in current["items"]}
+            strong = [s for s in candidates
+                      if s.side == trend and s.model_score >= STRONG_MIN_SCORE and s.oos_n >= STRONG_MIN_SAMPLES
+                      and (s.pair, s.entry) not in used
+                      and earliest <= datetime.fromisoformat(s.entry) <= latest]
+            if not strong:
+                continue
+            # soonest entry first, then the strongest score, then the bigger sample
+            best = min(strong, key=lambda s: (s.entry, -s.model_score, -s.oos_n))
+            for idx in live.append_signals(sid, [best]):
+                live.update_item(sid, idx, history_n=best.oos_n,
+                                 post_at=signals.now_feed().isoformat())   # post now, never hold it
+                schedule_live(context.application, sid, idx)
             await live_scan_progress(context.bot, sid, 100,
-                f"No open pairs meet {meta['min_payout']}% payout. Retrying in 60 seconds.")
+                                     f"{pair} · Signal sent. Waiting for its result before scanning again.")
+            return
+        await live_scan_progress(context.bot, sid, 100,
+                                 f"No {STRONG_MIN_SCORE:.0f}%+ setup right now. Rescanning.")
     except Exception:
         log.exception("Auto live session scan failed for %s", sid)
-        await live_scan_progress(context.bot, sid, 100,
-                                 "Scan failed. Retrying on the next cycle. Check broker feed and bot logs.")
+        await live_scan_progress(context.bot, sid, 100, "Scan failed. Retrying. Check the feed and bot logs.")
 
 
 async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2492,7 +2523,7 @@ async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def schedule_auto_live_session(app, sid):
-    app.job_queue.run_repeating(auto_live_session_job, interval=60, first=1,
+    app.job_queue.run_repeating(auto_live_session_job, interval=20, first=1,
                                data={"sid": sid}, name=f"autosession:{sid}",
                                job_kwargs={"max_instances": 1, "coalesce": True})
 

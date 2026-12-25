@@ -326,6 +326,9 @@ def format_message(it: dict, sess: dict | None = None) -> str:
              f"ENTRY    {entry.strftime('%I:%M %p')} ({signals.tz_label()})",
              "EXPIRY   1 MIN · 60 SEC COUNTDOWN",
              f"BROKER   {_broker_name(it)}"]
+    if it.get("history_n"):
+        lines.append(f"HISTORY  {float(it.get('model_score') or 0):.0f}% match · {it['history_n']} samples · "
+                     f"{str(it.get('strategy', '')).upper()}")
     if meta.get("conf"):
         lines.append(f"CONFIDENCE  {meta['conf']}%+")
     if signals.SHOW_STATS:
