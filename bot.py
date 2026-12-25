@@ -2349,16 +2349,48 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         if any((s.get("meta") or {}).get("auto_session") for s in live.active_sessions(user.id)):
             await q.answer("An automatic live session is already running.", show_alert=True)
             return
+        try:
+            await context.bot.send_message(acct["channel_id"],
+                f"📡 LIVE SESSION CONNECTED\nBroker: {state['broker'].replace('_', ' ').upper()}\n"
+                f"Minimum payout: {state['min_payout']}%\nAuto AI scanner started.")
+        except Exception:
+            log.exception("Could not connect live session channel for user %s", user.id)
+            await q.answer("Cannot post to the channel. Connect the channel and check bot permissions first.", show_alert=True)
+            return
         now = signals.now_feed().isoformat()
         sid = live.create_session(user.id, acct["channel_id"], acct.get("channel_title") or "", [],
-                                  dict(state, auto_session=True, last_partial=now))
+                                  dict(state, auto_session=True, last_partial=now,
+                                       progress_chat=chat_id, progress_message=q.message.message_id))
         schedule_auto_live_session(context.application, sid)
         state.clear()
-        await show(q, f"📡 Live Session #{sid} started. Auto AI scanning is active.",
+        await show(q, f"📡 Live Session #{sid} connected\n\n🔎 Scanner starting…\n░░░░░░░░░░ 0%",
                    InlineKeyboardMarkup([[btn("⏹ Stop Live", f"livestop:{sid}", "danger")],
                                          [btn("Back to Home", "home", "primary")]]))
     else:
         await q.answer("Please restart Live Session setup.", show_alert=True)
+
+
+async def live_scan_progress(bot, sid, percent, detail):
+    sess = live.get(sid)
+    if not sess:
+        return
+    meta = sess.get("meta") or {}
+    if not meta.get("progress_message"):
+        return
+    percent = max(0, min(100, percent))
+    filled = percent // 10
+    bar = "🟩" * filled + "⬜" * (10 - filled)
+    text = f"📡 LIVE SESSION #{sid} · Auto AI scanner\n{bar} {percent}%\n{detail}"
+    try:
+        await bot.edit_message_text(chat_id=meta["progress_chat"], message_id=meta["progress_message"],
+            text=text, reply_markup=InlineKeyboardMarkup([
+                [btn("⏹ Stop Live", f"livestop:{sid}", "danger")],
+                [btn("Back to Home", "home", "primary")]]))
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            log.debug("Live scanner progress edit failed for %s: %s", sid, exc)
+    except Exception:
+        log.debug("Live scanner progress unavailable for %s", sid, exc_info=True)
 
 
 async def auto_live_session_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2372,17 +2404,39 @@ async def auto_live_session_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     meta = sess["meta"]
     session = context.application.bot_data["session"]
     try:
+        await live_scan_progress(context.bot, sid, 10, "Checking open markets and minimum payout…")
         now = signals.now_feed()
         markets_now = await feed.get_open_markets(session, meta["broker"])
         eligible = signals.eligible_pairs(markets_now, "both", meta["min_payout"])
         if eligible:
-            pair = eligible[meta.get("cursor", 0) % len(eligible)]["symbol"]
-            live.update_session_meta(sid, cursor=meta.get("cursor", 0) + 1)
-            start = now.replace(second=0, microsecond=0) + timedelta(minutes=2)
-            _, candidates, _ = await signals.generate_future(
-                session, pairs=[pair], broker=meta["broker"], min_payout=meta["min_payout"],
-                strategy_mode="auto", window=(start, start + timedelta(minutes=5)), list_limit=5)
+          scan_started = time.monotonic()
+          for offset in range(len(eligible)):
+            if time.monotonic() - scan_started > 90:
+                await live_scan_progress(context.bot, sid, 100,
+                    "Scan batch finished without a qualifying signal. Continuing with the next pairs on the next cycle.")
+                return
+            cursor = meta.get("cursor", 0) + offset
+            pair = eligible[cursor % len(eligible)]["symbol"]
+            live.update_session_meta(sid, cursor=cursor + 1)
+            progress = 10 + int(85 * offset / len(eligible))
+            await live_scan_progress(context.bot, sid, progress,
+                                     f"Scanning {pair} · pair {offset + 1}/{len(eligible)}")
             trend, pressure = await read_direction_indicators(session, meta["broker"], pair)
+            await live_scan_progress(context.bot, sid, progress, f"{pair} · Trend {trend or 'unavailable'} · Pressure {pressure or 'unavailable'}")
+            if trend not in ("CALL", "PUT") or pressure != trend:
+                continue
+            current = live.get(sid)
+            if not current or current.get("meta", {}).get("stopped"):
+                return
+            start = now.replace(second=0, microsecond=0) + timedelta(minutes=2)
+            start = max(start, signals.now_feed().replace(second=0, microsecond=0) + timedelta(minutes=2))
+            try:
+                _, candidates, _ = await asyncio.wait_for(signals.generate_future(
+                    session, pairs=[pair], broker=meta["broker"], min_payout=meta["min_payout"],
+                    strategy_mode="auto", window=(start, start + timedelta(minutes=5)), list_limit=5), timeout=45)
+            except asyncio.TimeoutError:
+                continue
+            await live_scan_progress(context.bot, sid, progress, f"{pair} · Checking strategy agreement…")
             candidates = [s for s in candidates if s.ta_votes >= 2 and s.side == trend == pressure]
             candidates.sort(key=lambda s: (-s.ta_votes, -s.filter_rate, s.entry))
             existing = live.get(sid)["items"]
@@ -2398,8 +2452,18 @@ async def auto_live_session_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 break
             for idx in live.append_signals(sid, chosen):
                 schedule_live(context.application, sid, idx)
+            if chosen:
+                await live_scan_progress(context.bot, sid, 100, f"{pair} · Signal scheduled. Continuing scans.")
+                return
+          await live_scan_progress(context.bot, sid, 100,
+              f"Scanned {len(eligible)} eligible pairs · No qualifying signal yet. Rescanning next cycle.")
+        else:
+            await live_scan_progress(context.bot, sid, 100,
+                f"No open pairs meet {meta['min_payout']}% payout. Retrying in 60 seconds.")
     except Exception:
         log.exception("Auto live session scan failed for %s", sid)
+        await live_scan_progress(context.bot, sid, 100,
+                                 "Scan failed. Retrying on the next cycle. Check broker feed and bot logs.")
 
 
 async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
