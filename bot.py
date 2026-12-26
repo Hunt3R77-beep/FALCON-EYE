@@ -4043,7 +4043,9 @@ async def post_init(app: Application) -> None:
     app.bot_data["session"] = aiohttp.ClientSession()
     asyncio.create_task(compress_candle_stores(), name="candle-store-compression")
     if app.job_queue:
-        app.job_queue.run_repeating(heat_backtest_job, interval=60, first=30,
+        app.job_queue.run_repeating(heat_seed_job, interval=15, first=1,
+                                    name="heat-seed", job_kwargs={"max_instances": 1, "coalesce": True})
+        app.job_queue.run_repeating(heat_backtest_job, interval=15, first=5,
                                     name="heat-backtests", job_kwargs={"max_instances": 1, "coalesce": True})
         for sess in live.active_sessions():
             if (sess.get("meta") or {}).get("auto_session") and not sess["meta"].get("stopped"):
@@ -4084,6 +4086,41 @@ async def warm_market_caches(session) -> None:
             log.warning("Startup market cache failed for %s: %s", broker, result)
 
 
+def heat_store_pairs():
+    for broker, directory in (("quotex", backtest.DATA_DIR), ("pocket_option", backtest.PO_DATA_DIR)):
+        if not os.path.isdir(directory):
+            continue
+        pairs = sorted({f[:-7] if f.endswith(".csv.gz") else f[:-4]
+                        for f in os.listdir(directory) if f.endswith((".csv", ".csv.gz"))})
+        for pair in pairs:
+            paths = [os.path.join(directory, pair + ext) for ext in (".csv", ".csv.gz")]
+            stamp = max((os.stat(path).st_mtime_ns for path in paths if os.path.isfile(path)), default=0)
+            yield broker, directory, pair, stamp
+
+
+def heat_seed_step():
+    saved = heat_backtests.load()
+    entries = []
+    for broker, directory, pair, stamp in heat_store_pairs():
+        if saved.get(broker, {}).get(pair, {}).get("stamp") == stamp:
+            continue
+        try:
+            frame = backtest.load_store(pair, directory)
+            score = pair_heatmap.scores(frame)
+            entries.append((broker, pair, dict(stamp=stamp, heat=score, status="pending", results=[])))
+        except Exception:
+            log.exception("Heat seed failed for %s %s", broker, pair)
+        if len(entries) >= 20:
+            break
+    if entries:
+        heat_backtests.seed_pairs(entries)
+
+
+async def heat_seed_job(context):
+    if not accounts.maintenance_mode():
+        await asyncio.to_thread(heat_seed_step)
+
+
 def heat_backtest_step():
     """Process one changed local candle store per run."""
     saved = heat_backtests.load()
@@ -4096,13 +4133,15 @@ def heat_backtest_step():
             paths = [os.path.join(directory, pair + ext) for ext in (".csv", ".csv.gz")]
             stamp = max((os.stat(path).st_mtime_ns for path in paths if os.path.isfile(path)), default=0)
             old = saved.get(broker, {}).get(pair, {})
-            if old.get("stamp") == stamp:
+            if old.get("stamp") == stamp and old.get("status") != "pending":
                 continue
             try:
                 frame = backtest.load_store(pair, directory)
-                results = heat_backtests.simulate(frame) if frame is not None else []
                 score = pair_heatmap.scores(frame)
+                heat_backtests.save_pair(broker, pair, dict(stamp=stamp, heat=score, status="pending", results=[]))
+                results = heat_backtests.simulate(frame) if frame is not None else []
                 heat_backtests.save_pair(broker, pair, dict(stamp=stamp, heat=score, results=results,
+                                          status="complete",
                                           updated=signals.now_feed().isoformat()))
             except Exception:
                 log.exception("Heat backtest failed for %s %s", broker, pair)
@@ -4123,7 +4162,8 @@ async def admin_heat_view(q, broker=None, pair_page=0, config_page=0):
             [btn("Back", "adm", "danger")]]))
         return
     data = heat_backtests.load().get(broker, {})
-    pairs = sorted(data, key=lambda p: (-(data[p].get("heat") or {}).get("heat", 0), p))
+    pairs = sorted(data, key=lambda p: (data[p].get("status") == "pending",
+                                       -(data[p].get("heat") or {}).get("heat", 0), p))
     if not pairs:
         await show(q, "No background results yet. Local candle history is required.", ADMIN_BACK)
         return
@@ -4139,6 +4179,7 @@ async def admin_heat_view(q, broker=None, pair_page=0, config_page=0):
     heat = row.get("heat") or {}
     lines = [f"🔥 ADMIN HEAT BACKTEST · {broker}", f"{pair} · Pair {pair_page + 1}/{len(pairs)}",
              f"Heat {heat.get('heat', 'N/A')} · Stab {heat.get('stability', 'N/A')} · Act {heat.get('activity', 'N/A')}",
+             f"Backtest status: {row.get('status', 'failed' if row.get('error') else 'complete')}",
              "Historical next-candle simulations · pressure uses closed-candle proxy.",
              "Fast/Pro are proxies. Pro windows share next-candle decisions.", ""]
     for r in results[config_page * 8:(config_page + 1) * 8]:

@@ -18,6 +18,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 
 import pandas as pd
+import run_stats
 import numpy as np
 
 import feed
@@ -1775,7 +1776,8 @@ def format_session_report(meta: dict | None, sigs: list[Signal]) -> str:
         result_icon = ICONS.get(signal.result, "❓") + ("⚠️" if low_otc_payout else "")
         lines.append(f"□ M1 {pair} - {time_label} - {signal.side}  {result_icon}")
     accuracy = f"{wins / settled * 100:.1f}%" if settled else "n/a"
-    lines += [LINE, f"🎯 Session accuracy: {accuracy} ({wins}W / {losses}L)", f"🕊 {BOT_NAME}"]
+    runs = run_stats.lines(s.result for s in entries if eligible(s))
+    lines += [LINE, f"🎯 Session accuracy: {accuracy} ({wins}W / {losses}L)", *runs, f"🕊 {BOT_NAME}"]
     return "\n".join(lines)
 
 

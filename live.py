@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 import signals
 import storage
+import run_stats
 
 LIVE_DB = storage.file_path("LIVE_DB", "live_db.json")
 LEAD_SECONDS = int(os.getenv("LIVE_LEAD_SECONDS", "60"))   # post this long BEFORE the entry candle opens
@@ -222,6 +223,13 @@ def _rate(num: int, den: int) -> str:
     return f"{num / den * 100:.1f}%" if den else "n/a"
 
 
+def session_run_lines(sess):
+    items = sorted((i for i in sess["items"] if i["status"] == "sent" and
+                    not (is_ignored(i) and i.get("result") == "LOSS")),
+                   key=lambda i: datetime.fromisoformat(i["entry"]))
+    return run_stats.lines(i.get("result") for i in items)
+
+
 RESULT_LABEL = {"WIN": "✅ DIRECT WIN", "WIN1": "✅ MTG WIN · STEP 1", "LOSS": "❌ LOSS · BOTH STEPS",
                 "LOSS_TIE": "💢✅ MTG DOJI WIN", "TIE": "💢✅ DOJI WIN",
                 "DOJI": "💢✅ DOJI WIN · NO MARTINGALE",
@@ -265,7 +273,7 @@ def format_result(it: dict, sess: dict, mm_lines: list[str] | None = None) -> st
         lines.append(f"PRICE    {_price(it.get('price_open'))} → {_price(it.get('price_close'))}")
     lines += [f"BROKER   {_broker_name(it)}", f"PAYOUT   {float(it.get('payout') or 0):.0f}%",
               signals.LINE, f"📊 SESSION  {t['done']} settled · {t['wins']} wins · {t['losses']} losses · {t['avoids']} avoid",
-              f"🎯 WIN RATE  {_rate(t['wins'], t['wins'] + t['losses'])}"]
+              f"🎯 WIN RATE  {_rate(t['wins'], t['wins'] + t['losses'])}", *session_run_lines(sess)]
     if mm_lines:
         lines += [signals.LINE, "💰 FALCON MM · NEXT TRADE", *mm_lines]
     lines.append(f"🕊 {signals.BOT_NAME}")
@@ -337,7 +345,8 @@ def format_partial_report_parts(sess: dict) -> list[str]:
         content += [f"📊 PART {part + 1}/{total}", *lines[part * 20:(part + 1) * 20]]
         if part == total - 1:
             content += [signals.LINE,
-                        f"🎯 Session accuracy: {_rate(t['wins'], settled)} ({t['wins']}W / {t['losses']}L)"]
+                        f"🎯 Session accuracy: {_rate(t['wins'], settled)} ({t['wins']}W / {t['losses']}L)",
+                        *session_run_lines(sess)]
         parts.append("\n".join(content))
     return parts
 
@@ -380,6 +389,7 @@ def format_report(sess: dict) -> str:
         icon = "⚠️ AVOID" if is_ignored(i) and result == "LOSS" else icons.get(result, "❓")
         lines.append(f"❐ M1 {i['name'].upper()} - {tm} - {i['side']}  {icon}")
     lines += [signals.LINE, f"🎯 Session accuracy: {_rate(t['wins'], settled)} ({t['wins']}W / {t['losses']}L)",
+              *session_run_lines(sess),
               f"🕊 {signals.BOT_NAME}"]
     return "\n".join(lines)
 

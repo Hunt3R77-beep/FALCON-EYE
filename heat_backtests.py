@@ -36,6 +36,19 @@ def save_pair(broker, pair, result):
         os.replace(tmp, FILE)
 
 
+def seed_pairs(entries):
+    with LOCK:
+        data = load()
+        for broker, pair, result in entries:
+            old = data.setdefault(broker, {}).get(pair)
+            if not old or old.get("stamp") != result["stamp"]:
+                data[broker][pair] = result
+        tmp = FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, allow_nan=False)
+        os.replace(tmp, FILE)
+
+
 def pressure_filter(df, signal):
     span = (df.high - df.low).replace(0, np.nan)
     pressure = (df.close - df.low) / span
@@ -54,7 +67,10 @@ def simulate(df):
     def record(label, signal):
         for pressure in (False, True):
             s = pressure_filter(df, signal) if pressure else signal
-            trades = backtest.run_trades(df, s, opts)
+            # Indicators retain their full warm-up history. Only the held-out
+            # window and its preceding signal candle need trade simulation.
+            start = max(0, df.index.get_loc(split) - 1)
+            trades = backtest.run_trades(df.iloc[start:], s.iloc[start:], opts)
             oos = trades[trades.entry >= split]
             wins = int(oos.result.isin(["WIN", "WIN1"]).sum())
             losses = int(oos.result.isin(["LOSS", "LOSS_TIE"]).sum())
