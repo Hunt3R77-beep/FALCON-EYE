@@ -34,6 +34,7 @@ import chart  # noqa: E402
 import deep_scan  # noqa: E402
 import live  # noqa: E402
 import monitor  # noqa: E402
+import pair_heatmap  # noqa: E402
 import pnl  # noqa: E402
 import signals  # noqa: E402
 import storage  # noqa: E402
@@ -1304,6 +1305,17 @@ def live_preview_text(sigs: list, channel_title: str) -> tuple[str, int]:
     return "\n".join(lines)[:3900], len(ok)
 
 
+def report_user_name(user_id, saved_name=None):
+    if saved_name and str(saved_name).strip() == str(user_id):
+        saved_name = None
+    name = saved_name or accounts.get(user_id).get("name") or "Unknown user"
+    return " ".join(str(name).split())[:60] or "Unknown user"
+
+
+def report_user_line(user_id, saved_name=None):
+    return f"👤 {report_user_name(user_id, saved_name)}"
+
+
 def matching_generated_list(user_id: int, sigs: list) -> dict | None:
     """Find a saved generated list containing the live-session signals, to avoid double-counting PNL."""
     keys = {(s.pair, s.entry, s.side.upper()) for s in sigs}
@@ -1610,7 +1622,7 @@ async def finish_check(tg_bot, sid: int) -> None:
         return
     live.set_report_sent(sid)                        # first, so two jobs finishing together can't double-post
     t = live.tally(sess)
-    report = live.format_report(sess) if t["total"] else None
+    report = (report_user_line(sess["user_id"]) + "\n\n" + live.format_report(sess)) if t["total"] else None
     report_posted = not report
     if report:
         try:
@@ -1627,8 +1639,8 @@ async def finish_check(tg_bot, sid: int) -> None:
         except Exception:
             log.exception("live session close sticker failed for session %s", sid)
     if t["total"] and AUTO_RESULTS_GROUP_ID is not None and AUTO_RESULTS_GROUP_ID != sess["channel_id"]:
-        group_report = (f"🏁 FINAL LIVE SESSION REPORT\n👤 User {sess['user_id']} · Session {sid}\n"
-                        + live.format_report(sess))
+        group_report = ("🏁 FINAL LIVE SESSION REPORT\n" + report_user_line(sess["user_id"]) +
+                        "\n\n" + live.format_report(sess))
         try:
             for start in range(0, len(group_report), 4000):   # Telegram message size limit
                 await tg_bot.send_message(AUTO_RESULTS_GROUP_ID, group_report[start:start + 4000])
@@ -2042,7 +2054,7 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
                                                          history_days_limit=history_days_limit, pulse_manual=pulse_manual)
         if sigs:
             owner_id = owner_id or chat_id
-            owner_name = accounts.get(owner_id).get("name") or str(owner_id)
+            owner_name = report_user_name(owner_id)
             list_meta = dict(meta or {}, text=text, origin="bot_generated", owner_id=owner_id,
                              owner_name=owner_name, list_uid=f"future-{chat_id}-{uuid.uuid4().hex}")
             list_meta["report_settings"] = dict(report_settings or {},
@@ -2055,7 +2067,7 @@ async def run_future(message, chat_id: int, session, hours: int | None = None,
                     saved_meta, _ = signals.load_saved_list(chat_id, saved_id)
                     schedule_auto_results(application, chat_id, saved_meta or list_meta)
                 group_post_text = (f"📥 <b>NEW FUTURE SIGNAL LIST</b>\n"
-                                   f"👤 {html.escape(str(owner_name))} · ID <code>{owner_id}</code>\n\n" + text)
+                                   f"👤 {html.escape(report_user_name(owner_id, owner_name))}\n\n" + text)
                 try:
                     for part in signals.chunks(group_post_text):
                         await application.bot.send_message(AUTO_RESULTS_GROUP_ID, part, parse_mode="HTML")
@@ -2128,7 +2140,7 @@ async def auto_results_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     owner_id = meta.get("owner_id", chat_id)
     owner_name = meta.get("owner_name") or accounts.get(owner_id).get("name") or str(owner_id)
     text = (f"📊 <b>AUTO SIGNAL RESULTS</b>\n"
-            f"👤 {html.escape(str(owner_name))} · ID <code>{owner_id}</code>\n\n"
+            f"👤 {html.escape(report_user_name(owner_id, owner_name))}\n\n"
             + signals.format_summary(meta, sigs))
     try:
         for part in signals.chunks(text):
@@ -2269,7 +2281,9 @@ async def maybe_send_future_session_report(bot, chat_id: int, meta: dict | None,
     if meta.get("session_report_sent"):
         return False
     try:
-        await bot.send_message(channel_id, signals.format_session_report(meta, sigs))
+        owner_id = meta.get("owner_id", chat_id)
+        await bot.send_message(channel_id, report_user_line(owner_id, meta.get("owner_name")) +
+                               "\n\n" + signals.format_session_report(meta, sigs))
         signals.mark_session_report_sent(chat_id, meta["list_uid"])
         meta["session_report_sent"] = True
         return True
@@ -2501,62 +2515,121 @@ def window_label(meta) -> str:
 
 
 async def show_live_pair_options(q, state):
-    await show(q, f"📡 Live Session · {live_market_label(state)}\nSelect pair options",
+    selected = state.get("scan_pairs")
+    selection = ("Auto Heat · heat ≥85" if state.get("pair_mode") == "heat_auto" else
+                 "All eligible pairs" if selected is None else f"{len(selected)} pairs selected")
+    await show(q, f"📡 Live Session · {live_market_label(state)}\n{selection}\nSelect pair options",
                InlineKeyboardMarkup([
         [btn("🎯 Payout", "lsess:payout", "primary"), btn("🔥 Heatmap", "lsess:heat:0", "primary")],
         [btn("Auto · Continue", "lsess:auto", "success")],
         [btn("Back", f"lsess:broker:{state['broker']}", "danger")]]))
 
 
+_pair_heat_cache = {}
+
+
+async def load_pair_heat(session, broker, pairs):
+    semaphore = asyncio.Semaphore(max(1, feed.MAX_PARALLEL))
+    result = {}
+
+    async def load(item):
+        symbol = item["symbol"]
+        key = (broker, symbol)
+        cached = _pair_heat_cache.get(key)
+        if cached and time.monotonic() - cached[0] < 90:
+            result[symbol] = cached[1]
+            return
+        async with semaphore:
+            try:
+                frame, minute = await candle_frame(session, broker, symbol)
+                if frame is None or frame.empty or frame.index[-1] < minute - pd.Timedelta(minutes=1):
+                    return
+                score = pair_heatmap.scores(frame)
+                if score:
+                    result[symbol] = score
+                    _pair_heat_cache[key] = (time.monotonic(), score)
+            except Exception as exc:
+                log.debug("Pair heat unavailable for %s: %r", symbol, exc)
+
+    tasks = [asyncio.create_task(load(item)) for item in pairs]
+    if tasks:
+        try:
+            await asyncio.wait(tasks, timeout=12)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    return result
+
+
 async def show_live_heatmap(q, context, state, page):
     try:
         markets = await feed.get_open_markets(context.application.bot_data["session"], state["broker"])
         pairs = live_market_pairs(markets, state)
-        records = await asyncio.to_thread(monitor.records, 7)
+        cached = state.get("heat_data")
+        if cached and time.monotonic() - cached["loaded"] < 60:
+            heat, best = cached["heat"], cached["best"]
+        else:
+            records = await asyncio.to_thread(monitor.records, 7)
+            best = pair_heatmap.best_strategies(records, state["broker"])
+            heat = await load_pair_heat(context.application.bot_data["session"], state["broker"], pairs)
+            state["heat_data"] = dict(loaded=time.monotonic(), heat=heat, best=best)
     except Exception:
         log.exception("Live Session heatmap lookup failed")
         await show(q, "Couldn't load the heatmap. Please try again.", InlineKeyboardMarkup([
             [btn("Retry", "lsess:heat:0", "primary")], [btn("Back", "lsess:pairs", "danger")]]))
         return
-    counts = {}
-    for row in records:
-        if row["broker"] != state["broker"] or row["result"] in ("DOJI", "TIE"):
-            continue
-        wins, losses = counts.setdefault(row["pair"], [0, 0])
-        if row["result"] in ("WIN", "WIN1"):
-            counts[row["pair"]][0] = wins + 1
-        elif row["result"] in ("LOSS", "LOSS_TIE"):
-            counts[row["pair"]][1] = losses + 1
-
-    def accuracy_order(item):
-        wins, losses = counts.get(item["symbol"], (0, 0))
-        total = wins + losses
-        return (total < 5, -wins / total if total else 0, -total, item["symbol"])
-
-    pairs.sort(key=accuracy_order)
+    pairs.sort(key=lambda item: (item["symbol"] not in heat,
+                                 -heat.get(item["symbol"], {}).get("heat", 0), item["symbol"]))
     pages = max(1, (len(pairs) + 14) // 15)
     page = max(0, min(page, pages - 1))
     now = signals.now_feed()
     seconds = 60 - now.second
-    lines = ["🔥 LIVE SESSION · ACCURACY HEATMAP", live_market_label(state),
-             "Recorded results · last 7 days · all strategies",
-             "🟢 ≥80%   🟡 60–79%   🔴 <60%   ⚪ Fewer than 5 results",
+    lines = ["💎 PAIR HEATMAP 💎", live_market_label(state),
+             "🟢 Heat ≥85   🟡 70–84   🔴 <70   ⚪ Unavailable",
+             f"Mode: {'Auto Heat · ≥85' if state.get('pair_mode') == 'heat_auto' else 'Manual Pairs'}",
              f"⏱ Next M1 open in {seconds}s", ""]
-    for item in pairs[page * 15:(page + 1) * 15]:
+    snapshot = []
+    selected = state.get("scan_pairs")
+    for item in pairs:
+        snapshot.append(dict(symbol=item["symbol"], color=pair_heatmap.color(heat.get(item["symbol"])),
+                             name=signals.pretty_name(item)))
+    state["heat_snapshot"] = snapshot
+    for index in range(page * 15, min((page + 1) * 15, len(pairs))):
+        item = pairs[index]
         payout = signals._payout(item) if item.get("payout_percent") is not None else None
-        wins, losses = counts.get(item["symbol"], (0, 0))
-        total = wins + losses
-        rate = 100 * wins / total if total else None
-        icon = "⚪" if total < 5 else "🟢" if rate >= 80 else "🟡" if rate >= 60 else "🔴"
+        score = heat.get(item["symbol"])
+        strategy = best.get(item["symbol"])
+        icon = {"w": "⚪", "g": "🟢", "y": "🟡", "r": "🔴"}[snapshot[index]["color"]]
         name = live.partial_pair_name(dict(pair=item["symbol"], name=signals.pretty_name(item)))
-        accuracy = f"{rate:.1f}%" if rate is not None else "N/A"
         payout_text = f"{payout:g}%" if payout is not None else "N/A"
-        lines.append(f"{icon} {name} · {accuracy} · {wins}W/{losses}L · Payout {payout_text}")
+        checked = (snapshot[index]["color"] == "g" if state.get("pair_mode") == "heat_auto" else
+                   selected is None or item["symbol"] in selected)
+        metrics = (f"heat {score['heat']} · stab {score['stability']} · act {score['activity']:.2f}"
+                   f" · agree {score['agreement']}/6"
+                   if score else "heat N/A")
+        lines.append(f"{index + 1}. {'✅' if checked else '☐'} {icon} {name} · {metrics}")
+        if strategy:
+            label = strategy_label(strategy["strategy"]) if strategy["strategy"] != "unknown" else "Unknown"
+            lines.append(f"   Best {label} · {strategy['wins']}/{strategy['total']} · Payout {payout_text}")
+        else:
+            lines.append(f"   Best N/A · Payout {payout_text}")
     if not pairs:
         lines.append("No open pairs match these settings.")
     lines.append(f"Page {page + 1}/{pages} · {len(pairs)} pairs")
-    lines.append("Historical accuracy does not predict the next result.")
-    buttons = []
+    lines.append("Choose Auto Heat or select pairs manually.")
+    lines.append("Best strategy uses 7-day records with at least 5 decisions.")
+    buttons = [[btn("🔥 Auto Heat ≥85", "lsess:pairmode:auto", "success"),
+                btn("📝 Manual Pairs", "lsess:pairmode:manual", "primary")],
+               [btn(f"Only {icon}", f"lsess:color:{color}", "primary")
+                for color, icon in (("g", "🟢"), ("y", "🟡"), ("r", "🔴"), ("w", "⚪"))],
+               [btn(f"+ {icon}", f"lsess:addcolor:{color}", "primary")
+                for color, icon in (("g", "🟢"), ("y", "🟡"), ("r", "🔴"), ("w", "⚪"))],
+               [btn("All pairs", "lsess:allpairs", "success"), btn("Clear", "lsess:clearpairs", "danger")]]
+    for start in range(page * 15, min((page + 1) * 15, len(pairs)), 5):
+        buttons.append([btn(str(i + 1), f"lsess:pick:{i}", "primary")
+                        for i in range(start, min(start + 5, (page + 1) * 15, len(pairs)))])
     navigation = []
     if page:
         navigation.append(btn("‹ Previous", f"lsess:heat:{page - 1}", "primary"))
@@ -2564,8 +2637,37 @@ async def show_live_heatmap(q, context, state, page):
         navigation.append(btn("Next ›", f"lsess:heat:{page + 1}", "primary"))
     if navigation:
         buttons.append(navigation)
-    buttons += [[btn("🔄 Refresh", f"lsess:heat:{page}", "success")], [btn("Back", "lsess:pairs", "danger")]]
+    buttons += [[btn("🔄 Refresh", f"lsess:heatrefresh:{page}", "success")], [btn("Back", "lsess:pairs", "danger")]]
     await show(q, "\n".join(lines), InlineKeyboardMarkup(buttons))
+
+
+def select_heatmap_pairs(state, action, value=None):
+    """Store an explicit symbol selection from the displayed heatmap snapshot."""
+    snapshot = state.get("heat_snapshot", [])
+    state["pair_mode"] = "manual"
+    all_symbols = {item["symbol"] for item in snapshot}
+    selected = set(state["scan_pairs"]) if state.get("scan_pairs") is not None else set(all_symbols)
+    page = 0
+    if action == "color":
+        selected = {item["symbol"] for item in snapshot if item["color"] == value}
+    elif action == "addcolor":
+        if state.get("scan_pairs") is None:
+            selected = set()
+        selected.update(item["symbol"] for item in snapshot if item["color"] == value)
+    elif action == "pick":
+        index = int(value)
+        if not 0 <= index < len(snapshot):
+            return 0
+        symbol = snapshot[index]["symbol"]
+        selected.symmetric_difference_update({symbol})
+        page = index // 15
+    elif action == "allpairs":
+        state.pop("scan_pairs", None)
+        return 0
+    elif action == "clearpairs":
+        selected = set()
+    state["scan_pairs"] = sorted(selected)
+    return page
 
 
 async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2611,10 +2713,32 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
                 [btn("Back", "lsess:pairs", "danger")]]))
     elif action == "heat" and state.get("market") in ("otc", "real", "both"):
         await show_live_heatmap(q, context, state, int(parts[2]))
+    elif action == "heatrefresh" and state.get("market") in ("otc", "real", "both"):
+        state.pop("heat_data", None)
+        for key in list(_auto_heat_sets):
+            if key[0] == state["broker"]:
+                _auto_heat_sets.pop(key, None)
+        for key in list(_pair_heat_cache):
+            if key[0] == state["broker"]:
+                _pair_heat_cache.pop(key, None)
+        await show_live_heatmap(q, context, state, int(parts[2]))
+    elif action == "pairmode" and state.get("market") in ("otc", "real", "both"):
+        state["pair_mode"] = "heat_auto" if parts[2] == "auto" else "manual"
+        state.pop("scan_pairs", None)
+        await show_live_heatmap(q, context, state, 0)
+    elif action in ("color", "addcolor", "pick", "allpairs", "clearpairs") and state.get("market") in ("otc", "real", "both"):
+        page = select_heatmap_pairs(state, action, parts[2] if len(parts) > 2 else None)
+        await show_live_heatmap(q, context, state, page)
     elif action == "pay" and state.get("market") in ("otc", "both"):
         state["min_payout"] = int(parts[2])
+        state.pop("scan_pairs", None)
+        state.pop("heat_snapshot", None)
+        state.pop("heat_data", None)
         await show_live_pair_options(q, state)
     elif action == "auto" and "min_payout" in state:
+        if state.get("pair_mode") != "heat_auto" and state.get("scan_pairs") == []:
+            await q.answer("Select at least one pair in the heatmap.", show_alert=True)
+            return
         await show(q, "Select strategy", InlineKeyboardMarkup([
             [btn("⚡ Fast Scan", "lsess:ai", "success"), btn("💎 Pro Scan 80%+", "lsess:pro", "primary")],
             [btn("🔬 Advance Scan", "lsess:advance", "primary"), btn("🔎 Deep Scan", "lsess:deep", "primary")],
@@ -2708,6 +2832,8 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             await q.answer("Cannot post to the channel. Connect the channel and check bot permissions first.", show_alert=True)
             return
         now = signals.now_feed().isoformat()
+        state.pop("heat_snapshot", None)
+        state.pop("heat_data", None)
         sid = live.create_session(user.id, acct["channel_id"], acct.get("channel_title") or "", [],
                                   dict(state, auto_session=True, last_partial=now,
                                        progress_chat=chat_id, progress_message=q.message.message_id))
@@ -2765,6 +2891,33 @@ def live_market_pairs(markets, meta):
             continue
         selected.append(item)
     return sorted(selected, key=lambda item: (-signals._payout(item), item["symbol"]))
+
+
+def live_scan_pairs(markets, meta):
+    pairs = live_market_pairs(markets, meta)
+    selected = meta.get("scan_pairs")
+    if selected is None:
+        return pairs
+    allowed = set(selected)
+    return [item for item in pairs if item["symbol"] in allowed]
+
+
+_auto_heat_sets = {}
+
+
+async def get_live_scan_pairs(session, markets, meta):
+    if meta.get("pair_mode") != "heat_auto":
+        return live_scan_pairs(markets, meta)
+    pairs = live_market_pairs(markets, meta)
+    key = (meta["broker"], tuple(sorted(item["symbol"] for item in pairs)))
+    cached = _auto_heat_sets.get(key)
+    if cached and time.monotonic() - cached[0] < 60:
+        heat = cached[1]
+    else:
+        heat = await load_pair_heat(session, meta["broker"], pairs)
+        _auto_heat_sets[key] = (time.monotonic(), heat)
+    return sorted((item for item in pairs if heat.get(item["symbol"], {}).get("heat", 0) >= 85),
+                  key=lambda item: (-heat[item["symbol"]]["heat"], item["symbol"]))
 
 
 # Same generation method as the Future Signal list, each strategy evaluated on its own.
@@ -2970,7 +3123,7 @@ async def _auto_live_scan(context, sid) -> None:
     session = context.application.bot_data["session"]
     try:
         markets_now = await feed.get_open_markets(session, broker)
-        pairs = [m["symbol"] for m in live_market_pairs(markets_now, meta)]
+        pairs = [m["symbol"] for m in await get_live_scan_pairs(session, markets_now, meta)]
         if not pairs:
             await live_scan_progress(context.bot, sid, 100, "No open pairs meet the selected market settings. Retrying.")
             return
@@ -3018,7 +3171,9 @@ async def timed_live_scan(context, sid, meta):
     except Exception as exc:
         log.warning("Timed scan market lookup failed for %s: %r", sid, exc)
         return
-    pairs = sorted(live_market_pairs(markets, meta), key=lambda item: item["symbol"])
+    pairs = await get_live_scan_pairs(session, markets, meta)
+    if meta.get("pair_mode") != "heat_auto":
+        pairs = sorted(pairs, key=lambda item: item["symbol"])
     if not pairs or (entry - signals.now_feed()).total_seconds() < 40:
         return
     cursor = meta.get("cursor", 0) % len(pairs)
@@ -3077,10 +3232,10 @@ async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             continue
         try:
             chunks = live.format_partial_report_parts(sess)
-            destinations = [(sess["channel_id"], chunk) for chunk in chunks]
+            destinations = [(sess["channel_id"], report_user_line(sess["user_id"]) + "\n" + chunk) for chunk in chunks]
             if AUTO_RESULTS_GROUP_ID is not None:
                 destinations.extend((AUTO_RESULTS_GROUP_ID,
-                    f"👤 User {sess['user_id']} · Session {sess['id']}\n" + chunk) for chunk in chunks)
+                    report_user_line(sess["user_id"]) + "\n" + chunk) for chunk in chunks)
             for destination, message in destinations:
                 try:
                     await context.bot.send_message(destination, message)
@@ -3979,7 +4134,7 @@ def main() -> None:
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^strategyday:(live|future):\d+$"))
-    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|pay:(70|75|80|90)|auto|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|6)|report:(15|30|60)|msg:(chart|text)|go)$"))
+    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(70|75|80|90)|auto|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|6)|report:(15|30|60)|msg:(chart|text)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
