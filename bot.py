@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import time
+import tempfile
 import uuid
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -26,6 +27,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 load_dotenv()
 import feed  # noqa: E402  (after load_dotenv so env settings apply)
 import accounts  # noqa: E402
+import backup  # noqa: E402
 import backtest  # noqa: E402
 import chart  # noqa: E402
 import live  # noqa: E402
@@ -504,6 +506,33 @@ live_preview: dict[int, list] = {}        # chat -> parsed signals awaiting "Sta
 admin_wait: dict[int, str] = {}           # chat -> "grant" | "revoke" while the admin types an ID
 
 BACK_HOME = InlineKeyboardMarkup([[btn("Back", "home", "primary")]])
+async def send_backup(context, admin_id: int, kind: str) -> None:
+    """Send saved data to the admin's PRIVATE chat, never to the chat where a button was pressed."""
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            if kind == "candles":                      # large: keep the bot responsive
+                parts, skipped = await asyncio.to_thread(backup.build, backup.candle_files(), folder, kind)
+            else:                                      # small: read in one go so no save happens midway
+                parts, skipped = backup.build(backup.data_files(), folder, "data")
+            if not parts:
+                await context.bot.send_message(admin_id, "No saved files found to download.")
+            for number, path in enumerate(parts, 1):
+                with open(path, "rb") as handle:
+                    await context.bot.send_document(
+                        admin_id, document=handle, filename=os.path.basename(path),
+                        caption=f"💾 {kind.title()} backup · part {number}/{len(parts)}\nPrivate: do not forward.",
+                        read_timeout=180, write_timeout=180)
+            if skipped:
+                await context.bot.send_message(admin_id, "⚠️ Too large to send: " + ", ".join(skipped)[:3500])
+    except Exception:
+        log.exception("Backup failed for admin %s", admin_id)
+        try:
+            await context.bot.send_message(admin_id, "⚠️ Backup failed. Open a private chat with the bot, "
+                                                     "press Start, and check the logs.")
+        except Exception:
+            log.warning("Could not tell admin %s that the backup failed", admin_id)
+
+
 def admin_markup() -> InlineKeyboardMarkup:
     maintenance = accounts.maintenance_mode()
     maintenance_button = btn("▶️ Resume User Access" if maintenance else "🛑 Start Maintenance",
@@ -516,6 +545,7 @@ def admin_markup() -> InlineKeyboardMarkup:
         [btn("📡 Feed / Socket Status", "adm:feed", "primary")],
         [btn("🩺 Diagnose Real Market", "adm:diag", "primary")],
         [btn("🔒 Toggle VIP-only", "adm:vip", "primary"), btn("📈 Backtest", "adm:bt", "primary")],
+        [btn("💾 Download Data", "adm:backup:data", "success"), btn("🕯 Download Candles", "adm:backup:candles", "primary")],
         [btn("Back to Home", "home", "danger")],
     ])
 
@@ -2858,6 +2888,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         accounts.set_maintenance_mode(enabled)
         state = "ON: regular users are blocked; admins retain access." if enabled else "OFF: user access is restored."
         await show(q, f"🧰 Maintenance mode {state}\n\n{admin_text()}", admin_markup())
+    elif data in ("adm:backup:data", "adm:backup:candles"):
+        await show(q, "💾 Preparing the backup. It will arrive in your private chat with this bot.", ADMIN_BACK)
+        await send_backup(context, user.id, data.rsplit(":", 1)[1])
     elif data == "adm:subs":
         await refresh_subscriber_profiles(context.bot)
         await show(q, subs_text(), ADMIN_BACK)
@@ -3520,7 +3553,7 @@ def main() -> None:
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
     app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|broker:(quotex|pocket_option)|pay:(70|75|80|90)|auto|ai|report:(15|30|60)|go)$"))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
