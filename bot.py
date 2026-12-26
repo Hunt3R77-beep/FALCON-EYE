@@ -1472,6 +1472,14 @@ async def finish_check(tg_bot, sid: int) -> None:
             await tg_bot.send_sticker(sess["channel_id"], live.SESSION_CLOSE_STICKER)
         except Exception:
             log.exception("live session close sticker failed for session %s", sid)
+    if t["total"] and AUTO_RESULTS_GROUP_ID is not None and AUTO_RESULTS_GROUP_ID != sess["channel_id"]:
+        group_report = (f"🏁 FINAL LIVE SESSION REPORT\n👤 User {sess['user_id']} · Session {sid}\n"
+                        + live.format_report(sess))
+        try:
+            for start in range(0, len(group_report), 4000):   # Telegram message size limit
+                await tg_bot.send_message(AUTO_RESULTS_GROUP_ID, group_report[start:start + 4000])
+        except Exception:
+            log.exception("Final live report to the group failed for session %s", sid)
     settled = t["wins"] + t["losses"]
     note = (f"📡 Live session finished: {t['total']} posted · {t['wins']}W · {t['losses']}L"
             + (f" · win rate {t['wins'] / settled * 100:.1f}%" if settled else "")
