@@ -329,7 +329,7 @@ def format_message(it: dict, sess: dict | None = None) -> str:
     if it.get("setup"):
         lines.append(f"SETUP    {it['setup']}")
         if it.get("flipped"):
-            lines.append("DIRECTION changed by live pressure")
+            lines.append("DIRECTION updated by live checks")
         elif it.get("history_n"):
             lines.append(f"HISTORY  {float(it.get('model_score') or 0):.0f}% match · {it.get('history_n', 0)} samples")
     if meta.get("conf"):

@@ -1291,6 +1291,10 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if not sess or not it or it["status"] != "pending":
         return                                       # cancelled or already handled
     if it.get("pressure_only"):
+        if not await wait_for_open_result(sid, idx):
+            await finish_check(context.bot, sid)
+            return
+        sess = live.get(sid)
         await apply_pressure(context, sid, idx)
         it = live.item(sid, idx)
         if it["status"] != "pending":
@@ -2454,7 +2458,7 @@ LIVE_GAP_MINUTES = 3        # minimum time between two entries
 LIVE_HORIZON_MINUTES = 6    # how far past the earliest free minute a signal may be scheduled
 PRESSURE_SECONDS = 5        # how often a waiting signal's direction is re-read
 POST_LEAD = max(int(os.getenv("LIVE_PRESSURE_POST_LEAD", "30")), live.LATE_GRACE + 10)  # post this long before entry
-PULSE_CANDLES = 3           # pulse alone is "strong" only if this many closed candles all press its way
+PULSE_LINE_BARS = 3         # pulse alone is "strong" only if the Supertrend line held its side this long
 _live_pool: dict[int, dict] = {}   # sid -> {pair: candidates}, filled one pair at a time
 STRONG_MIN_NOTICE = max(int(os.getenv("LIVE_STRONG_MIN_NOTICE", "20")), live.LATE_GRACE + 5)  # seconds
 _auto_scan_locks: dict[int, asyncio.Lock] = {}
@@ -2487,12 +2491,21 @@ async def running_pressure(session, broker, pair):
     return candle_pressure(frame.loc[[minute]].iloc[-1])
 
 
+async def current_supertrend(session, broker, pair):
+    """Pulse direction from the Supertrend as it is right now, forming candle included."""
+    raw = await signals.live_pulse_direction(session, pair, broker, include_forming=True)
+    side = signals.supertrend_target(raw, "pulse", broker)
+    return side if side in ("CALL", "PUT") else None
+
+
 async def pulse_is_strong(session, broker, pair, side) -> bool:
+    """Strong = the Supertrend LINE has stayed on this side for the last closed readings."""
     frame, minute = await candle_frame(session, broker, pair)
     if frame is None:
         return False
-    wanted = [minute - pd.Timedelta(minutes=n) for n in range(1, PULSE_CANDLES + 1)]
-    return all(t in frame.index and candle_pressure(frame.loc[[t]].iloc[-1]) == side for t in wanted)
+    line = backtest.sig_supertrend(frame.loc[frame.index < minute], period=10, multiplier=3)
+    wanted = 1 if side == "CALL" else -1
+    return len(line) >= 40 and bool((line.tail(PULSE_LINE_BARS) == wanted).all())
 
 
 def rank_setups(candidates, entry):
@@ -2541,8 +2554,12 @@ async def auto_live_session_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         await _auto_live_scan(context, sid)
 
 
-async def queue_best_setup(context, sid, pool) -> None:
-    """Pick the best setup across all scanned pairs for the earliest free minute."""
+def awaiting_result(sess) -> list[dict]:
+    return [i for i in sess["items"] if i["status"] == "sent" and not i.get("result")]
+
+
+async def queue_best_setup(context, sid, pool, pulse_pair: str | None = None) -> None:
+    """Queue one signal: Trend/Time of Day 80%+ first; Pulse on pulse_pair only when nothing is open."""
     sess = live.get(sid)
     if not sess or sess["meta"].get("stopped") or has_queued_signal(sess):
         return
@@ -2552,42 +2569,68 @@ async def queue_best_setup(context, sid, pool) -> None:
     taken = [datetime.fromisoformat(i["entry"]) for i in sess["items"] if i["status"] in ("sent", "pending")]
     if taken:
         earliest = max(earliest, max(taken) + timedelta(minutes=LIVE_GAP_MINUTES))
-    everything = [c for candidates in pool.values() for c in candidates]
-    for step in range(LIVE_HORIZON_MINUTES):
-        entry = earliest + timedelta(minutes=step)
-        for score, best, names in rank_setups(everything, entry):
-            if score[0] == 0:                    # pulse on its own must show a strong candle run
-                try:
-                    if not await pulse_is_strong(session, broker, best.pair, best.side):
-                        continue
-                except Exception as exc:
-                    log.warning("Pulse check failed for %s: %r", best.pair, exc)
+    open_pairs = {i["pair"] for i in awaiting_result(sess)}
+    everything = [c for candidates in pool.values() for c in candidates if c.pair not in open_pairs]
+    minutes = [earliest + timedelta(minutes=step) for step in range(LIVE_HORIZON_MINUTES)]
+    choices = [(e, r) for e in minutes for r in rank_setups(everything, e) if r[0][0] == 1]
+    if pulse_pair and not open_pairs:            # fallback, only after every Trend/Time choice
+        choices += [(e, r) for e in minutes for r in rank_setups(pool.get(pulse_pair, []), e) if r[0][0] == 0]
+    for entry, (score, best, names) in choices:
+        if score[0] == 0:                        # pulse on its own must show a strong candle run
+            try:
+                side = await current_supertrend(session, broker, best.pair)
+                if side is None:
                     continue
-            current = live.get(sid)
-            if not current or current["meta"].get("stopped") or has_queued_signal(current):
-                return
-            if entry < signals.now_feed() + timedelta(seconds=POST_LEAD):
-                return
-            for idx in live.append_signals(sid, [replace(best)]):
-                live.update_item(sid, idx, setup="+".join(names), history_n=best.oos_n if score[0] else 0,
-                                 original_side=best.side, flipped=False, pressure_only=True,
-                                 post_at=(entry - timedelta(seconds=POST_LEAD)).isoformat())
-                schedule_live(context.application, sid, idx)
-                await live_scan_progress(context.bot, sid, 100,
-                                         f"Next signal queued for {signals.feed_to_display(entry):%H:%M}. "
-                                         "Watching its pressure; scanning continues.")
-                return
+                best = replace(best, side=side)
+                if not await pulse_is_strong(session, broker, best.pair, side):
+                    continue
+            except Exception as exc:
+                log.warning("Pulse check failed for %s: %r", best.pair, exc)
+                continue
+        current = live.get(sid)
+        if not current or current["meta"].get("stopped") or has_queued_signal(current):
+            return
+        if entry < signals.now_feed() + timedelta(seconds=POST_LEAD):
+            continue
+        for idx in live.append_signals(sid, [replace(best)]):
+            live.update_item(sid, idx, setup="+".join(names), history_n=best.oos_n if score[0] else 0,
+                             original_side=best.side, flipped=False, pressure_only=True, pulse_only=not score[0],
+                             post_at=(entry - timedelta(seconds=POST_LEAD)).isoformat())
+            schedule_live(context.application, sid, idx)
+            await live_scan_progress(context.bot, sid, 100,
+                                     f"Next signal queued for {signals.feed_to_display(entry):%H:%M}. "
+                                     "It posts after the current result; scanning continues.")
+            return
+
+
+async def wait_for_open_result(sid, idx) -> bool:
+    """Hold a queued signal while an earlier one has no result. False if it got too late to trade."""
+    while True:
+        sess, it = live.get(sid), live.item(sid, idx)
+        if not sess or not it or it["status"] != "pending":
+            return False
+        if not awaiting_result(sess):
+            return True
+        left = datetime.fromisoformat(it["entry"]) - signals.now_feed()
+        if left < timedelta(seconds=live.LATE_GRACE + 3):
+            live.set_status(sid, idx, "cancelled")
+            return False
+        await asyncio.sleep(2)
 
 
 async def apply_pressure(context, sid, idx) -> None:
-    """Point a waiting signal the same way as the running candle. Neutral or missing keeps the direction."""
+    """Running-candle pressure decides the direction. If it is neutral or missing, Pulse follows the
+    Supertrend line colour (green = CALL, red = PUT) and other signals keep their direction."""
     sess, it = live.get(sid), live.item(sid, idx)
     if not sess or not it or it["status"] != "pending" or it.get("locked"):
         return
+    session = context.application.bot_data["session"]
     try:
-        side = await running_pressure(context.application.bot_data["session"], it["broker"], it["pair"])
+        side = await running_pressure(session, it["broker"], it["pair"])
+        if side not in ("CALL", "PUT") and it.get("pulse_only"):
+            side = await current_supertrend(session, it["broker"], it["pair"])
     except Exception as exc:
-        log.warning("Pressure read failed for %s: %r", it["pair"], exc)
+        log.warning("Direction read failed for %s: %r", it["pair"], exc)
         return
     it = live.item(sid, idx)                     # it may have been posted while we were reading
     if side in ("CALL", "PUT") and it["status"] == "pending" and not it.get("locked"):
@@ -2642,8 +2685,7 @@ async def _auto_live_scan(context, sid) -> None:
             except Exception as exc:
                 log.warning("Live scan skipped %s: %r", pair, exc)
                 pool.setdefault(pair, [])
-            if set(pairs) <= set(pool):          # "best of all pairs": every pair has been looked at
-                await queue_best_setup(context, sid, pool)
+            await queue_best_setup(context, sid, pool, pulse_pair=pair)
     except Exception as exc:
         log.exception("Auto live session scan failed for %s", sid)
         await live_scan_progress(context.bot, sid, 100,
