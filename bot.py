@@ -2500,6 +2500,74 @@ def window_label(meta) -> str:
     return f" · {meta.get('pro_window', 6)} min entry window" if meta.get("scan_mode") == "pro" else ""
 
 
+async def show_live_pair_options(q, state):
+    await show(q, f"📡 Live Session · {live_market_label(state)}\nSelect pair options",
+               InlineKeyboardMarkup([
+        [btn("🎯 Payout", "lsess:payout", "primary"), btn("🔥 Heatmap", "lsess:heat:0", "primary")],
+        [btn("Auto · Continue", "lsess:auto", "success")],
+        [btn("Back", f"lsess:broker:{state['broker']}", "danger")]]))
+
+
+async def show_live_heatmap(q, context, state, page):
+    try:
+        markets = await feed.get_open_markets(context.application.bot_data["session"], state["broker"])
+        pairs = live_market_pairs(markets, state)
+        records = await asyncio.to_thread(monitor.records, 7)
+    except Exception:
+        log.exception("Live Session heatmap lookup failed")
+        await show(q, "Couldn't load the heatmap. Please try again.", InlineKeyboardMarkup([
+            [btn("Retry", "lsess:heat:0", "primary")], [btn("Back", "lsess:pairs", "danger")]]))
+        return
+    counts = {}
+    for row in records:
+        if row["broker"] != state["broker"] or row["result"] in ("DOJI", "TIE"):
+            continue
+        wins, losses = counts.setdefault(row["pair"], [0, 0])
+        if row["result"] in ("WIN", "WIN1"):
+            counts[row["pair"]][0] = wins + 1
+        elif row["result"] in ("LOSS", "LOSS_TIE"):
+            counts[row["pair"]][1] = losses + 1
+
+    def accuracy_order(item):
+        wins, losses = counts.get(item["symbol"], (0, 0))
+        total = wins + losses
+        return (total < 5, -wins / total if total else 0, -total, item["symbol"])
+
+    pairs.sort(key=accuracy_order)
+    pages = max(1, (len(pairs) + 14) // 15)
+    page = max(0, min(page, pages - 1))
+    now = signals.now_feed()
+    seconds = 60 - now.second
+    lines = ["🔥 LIVE SESSION · ACCURACY HEATMAP", live_market_label(state),
+             "Recorded results · last 7 days · all strategies",
+             "🟢 ≥80%   🟡 60–79%   🔴 <60%   ⚪ Fewer than 5 results",
+             f"⏱ Next M1 open in {seconds}s", ""]
+    for item in pairs[page * 15:(page + 1) * 15]:
+        payout = signals._payout(item) if item.get("payout_percent") is not None else None
+        wins, losses = counts.get(item["symbol"], (0, 0))
+        total = wins + losses
+        rate = 100 * wins / total if total else None
+        icon = "⚪" if total < 5 else "🟢" if rate >= 80 else "🟡" if rate >= 60 else "🔴"
+        name = live.partial_pair_name(dict(pair=item["symbol"], name=signals.pretty_name(item)))
+        accuracy = f"{rate:.1f}%" if rate is not None else "N/A"
+        payout_text = f"{payout:g}%" if payout is not None else "N/A"
+        lines.append(f"{icon} {name} · {accuracy} · {wins}W/{losses}L · Payout {payout_text}")
+    if not pairs:
+        lines.append("No open pairs match these settings.")
+    lines.append(f"Page {page + 1}/{pages} · {len(pairs)} pairs")
+    lines.append("Historical accuracy does not predict the next result.")
+    buttons = []
+    navigation = []
+    if page:
+        navigation.append(btn("‹ Previous", f"lsess:heat:{page - 1}", "primary"))
+    if page + 1 < pages:
+        navigation.append(btn("Next ›", f"lsess:heat:{page + 1}", "primary"))
+    if navigation:
+        buttons.append(navigation)
+    buttons += [[btn("🔄 Refresh", f"lsess:heat:{page}", "success")], [btn("Back", "lsess:pairs", "danger")]]
+    await show(q, "\n".join(lines), InlineKeyboardMarkup(buttons))
+
+
 async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     user = update.effective_user
@@ -2530,37 +2598,42 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         broker = state["broker"]
         state.clear()
         state.update(broker=broker, market=parts[2])
-        if parts[2] == "real":
-            state["min_payout"] = 0
-            await show(q, "Live market · no payout minimum\nSelect pair mode", InlineKeyboardMarkup([
-                [btn("Auto", "lsess:auto", "success")],
-                [btn("Back", f"lsess:broker:{broker}", "danger")]]))
+        state["min_payout"] = 0 if parts[2] == "real" else 80
+        await show_live_pair_options(q, state)
+    elif action == "pairs" and state.get("market") in ("otc", "real", "both"):
+        await show_live_pair_options(q, state)
+    elif action == "payout" and state.get("market") in ("otc", "real", "both"):
+        if state["market"] == "real":
+            await show_live_pair_options(q, state)
         else:
             await show(q, "Select OTC minimum payout", InlineKeyboardMarkup([
                 [btn(f"{p}%", f"lsess:pay:{p}", "primary") for p in (80, 90)],
-                [btn("Back", f"lsess:broker:{broker}", "danger")]]))
+                [btn("Back", "lsess:pairs", "danger")]]))
+    elif action == "heat" and state.get("market") in ("otc", "real", "both"):
+        await show_live_heatmap(q, context, state, int(parts[2]))
     elif action == "pay" and state.get("market") in ("otc", "both"):
         state["min_payout"] = int(parts[2])
-        await show(q, "Select pair mode", InlineKeyboardMarkup([
-            [btn("Auto", "lsess:auto", "success"), btn("Back", "lsess:start", "danger")]]))
+        await show_live_pair_options(q, state)
     elif action == "auto" and "min_payout" in state:
         await show(q, "Select strategy", InlineKeyboardMarkup([
             [btn("⚡ Fast Scan", "lsess:ai", "success"), btn("💎 Pro Scan 80%+", "lsess:pro", "primary")],
             [btn("🔬 Advance Scan", "lsess:advance", "primary"), btn("🔎 Deep Scan", "lsess:deep", "primary")],
             [btn("Back", "lsess:start", "danger")]]))
     elif action == "deep" and "min_payout" in state:
-        state.update(scan_mode="deep", pressure=False)
+        state.update(scan_mode="deep")
+        state.pop("pressure", None)
         state.pop("pro_window", None)
         state.pop("confirmations", None)
         state.pop("partial_minutes", None)
-        await show(q, "🔎 Deep Scan\n"
-                   "Pressure is disabled.\n"
-                   "Signals require at least 35 seconds of notice.\nSelect partial report interval",
+        await show(q, "🔎 Deep Scan · Select pressure mode\n"
+                   "ON requires running-candle pressure to confirm the direction.\n"
+                   "OFF uses the scan direction alone.",
                    InlineKeyboardMarkup([
-            [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
+            [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
             [btn("Back", "lsess:auto", "danger")]]))
     elif action == "advance" and "min_payout" in state:
-        state.update(scan_mode="advance", pressure=False)
+        state.update(scan_mode="advance")
+        state.pop("pressure", None)
         state.pop("pro_window", None)
         state.pop("confirmations", None)
         state.pop("partial_minutes", None)
@@ -2570,10 +2643,12 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             [btn("Back", "lsess:auto", "danger")]]))
     elif action == "confirm" and state.get("scan_mode") == "advance":
         state["confirmations"] = int(parts[2])
-        await show(q, "Advance Scan · Pressure is disabled.\n"
-                   "Signals require at least 35 seconds of notice.\nSelect partial report interval",
+        state.pop("pressure", None)
+        await show(q, "Advance Scan · Select pressure mode\n"
+                   "ON requires running-candle pressure to confirm the direction.\n"
+                   "OFF uses the scan direction alone.",
                    InlineKeyboardMarkup([
-            [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
+            [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
             [btn("Back", "lsess:advance", "danger")]]))
     elif action == "pro" and "min_payout" in state:
         state["scan_mode"] = "pro"
@@ -2597,9 +2672,12 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             [btn("Back", "lsess:pro" if action == "win" else "lsess:auto", "danger")]]))
     elif action == "pr" and "scan_mode" in state:
         state["pressure"] = parts[2] == "on"
+        back = ("lsess:deep" if state["scan_mode"] == "deep" else
+                f"lsess:confirm:{state['confirmations']}" if state["scan_mode"] == "advance" and
+                state.get("confirmations") in (3, 4, 5) else "lsess:auto")
         await show(q, "Select partial report interval", InlineKeyboardMarkup([
             [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
-            [btn("Back", "lsess:auto", "danger")]]))
+            [btn("Back", back, "danger")]]))
     elif action == "report" and "pressure" in state and (
             state.get("scan_mode") != "advance" or state.get("confirmations") in (3, 4, 5)):
         state["partial_minutes"] = int(parts[2])
@@ -2961,6 +3039,12 @@ async def timed_live_scan(context, sid, meta):
                 continue
             side, votes = (deep_scan.evaluate(frame) if deep else
                            advance_scan.evaluate(frame, meta.get("confirmations", 3)))
+            if side and meta.get("pressure", False):
+                if minute not in frame.index:
+                    continue
+                pressure = candle_pressure(frame.loc[[minute]].iloc[-1])
+                if pressure != side:
+                    continue
         except Exception as exc:
             log.debug("Timed scan skipped %s: %r", market["symbol"], exc)
             continue
@@ -3895,7 +3979,7 @@ def main() -> None:
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^strategyday:(live|future):\d+$"))
-    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|broker:(quotex|pocket_option)|market:(otc|real|both)|pay:(70|75|80|90)|auto|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|6)|report:(15|30|60)|msg:(chart|text)|go)$"))
+    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|pay:(70|75|80|90)|auto|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|6)|report:(15|30|60)|msg:(chart|text)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s

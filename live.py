@@ -303,7 +303,7 @@ def format_partial_report_parts(sess: dict) -> list[str]:
             label = "⚠️ AVOID"
         else:
             label = signals.ICONS.get(result, "❓")
-        lines.append(f"📌 M1 {partial_pair_name(item)} - {entry} - {item['side'].upper()}  {label}")
+        lines.append(f"☐ M1 {partial_pair_name(item)} - {entry} - {item['side'].upper()}  {label}")
     if not lines:
         return ["No signals posted yet."]
     t = tally(sess)
