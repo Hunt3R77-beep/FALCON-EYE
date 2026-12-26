@@ -26,6 +26,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 
 load_dotenv()
 import feed  # noqa: E402  (after load_dotenv so env settings apply)
+import heat_backtests  # noqa: E402
 import accounts  # noqa: E402
 import advance_scan  # noqa: E402
 import backup  # noqa: E402
@@ -549,6 +550,7 @@ def admin_markup() -> InlineKeyboardMarkup:
         [btn("📡 Feed / Socket Status", "adm:feed", "primary")],
         [btn("🩺 Diagnose Real Market", "adm:diag", "primary")],
         [btn("🔒 Toggle VIP-only", "adm:vip", "primary"), btn("📈 Backtest", "adm:bt", "primary")],
+        [btn("🔥 Pair Heat Backtests", "adm:heat", "primary")],
         [btn("💾 Download Data", "adm:backup:data", "success"), btn("🕯 Download Candles", "adm:backup:candles", "primary")],
         [btn("Back to Home", "home", "danger")],
     ])
@@ -2520,7 +2522,7 @@ async def show_live_pair_options(q, state):
                  "All eligible pairs" if selected is None else f"{len(selected)} pairs selected")
     await show(q, f"📡 Live Session · {live_market_label(state)}\n{selection}\nSelect pair options",
                InlineKeyboardMarkup([
-        [btn("🎯 Payout", "lsess:payout", "primary"), btn("🔥 Heatmap", "lsess:heat:0", "primary")],
+        [btn("🎯 Payout", "lsess:payout", "primary"), btn("🔥 Heatmap Auto", "lsess:heat:0", "primary")],
         [btn("Auto · Continue", "lsess:auto", "success")],
         [btn("Back", f"lsess:broker:{state['broker']}", "danger")]]))
 
@@ -2713,23 +2715,17 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
                 [btn(f"{p}%", f"lsess:pay:{p}", "primary") for p in (80, 90)],
                 [btn("Back", "lsess:pairs", "danger")]]))
     elif action == "heat" and state.get("market") in ("otc", "real", "both"):
-        await show_live_heatmap(q, context, state, int(parts[2]))
+        state["pair_mode"] = "heat_auto"
+        state.pop("scan_pairs", None)
+        await show_live_pair_options(q, state)
     elif action == "heatrefresh" and state.get("market") in ("otc", "real", "both"):
-        state.pop("heat_data", None)
-        for key in list(_auto_heat_sets):
-            if key[0] == state["broker"]:
-                _auto_heat_sets.pop(key, None)
-        for key in list(_pair_heat_cache):
-            if key[0] == state["broker"]:
-                _pair_heat_cache.pop(key, None)
-        await show_live_heatmap(q, context, state, int(parts[2]))
+        await show_live_pair_options(q, state)
     elif action == "pairmode" and state.get("market") in ("otc", "real", "both"):
         state["pair_mode"] = "heat_auto" if parts[2] == "auto" else "manual"
         state.pop("scan_pairs", None)
-        await show_live_heatmap(q, context, state, 0)
+        await show_live_pair_options(q, state)
     elif action in ("color", "addcolor", "pick", "allpairs", "clearpairs") and state.get("market") in ("otc", "real", "both"):
-        page = select_heatmap_pairs(state, action, parts[2] if len(parts) > 2 else None)
-        await show_live_heatmap(q, context, state, page)
+        await show_live_pair_options(q, state)
     elif action == "pay" and state.get("market") in ("otc", "both"):
         state["min_payout"] = int(parts[2])
         state.pop("scan_pairs", None)
@@ -3484,6 +3480,11 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show(q, subs_text(), ADMIN_BACK)
     elif data == "adm:users":
         await show(q, users_text(), ADMIN_BACK)
+    elif data == "adm:heat":
+        await admin_heat_view(q)
+    elif data.startswith("adm:heat:"):
+        _, _, broker, pair_page, config_page = data.split(":")
+        await admin_heat_view(q, broker, int(pair_page), int(config_page))
     elif data in ("adm:grant", "adm:revoke"):
         kind = data.split(":")[1]
         admin_wait[chat_id] = kind
@@ -4042,6 +4043,8 @@ async def post_init(app: Application) -> None:
     app.bot_data["session"] = aiohttp.ClientSession()
     asyncio.create_task(compress_candle_stores(), name="candle-store-compression")
     if app.job_queue:
+        app.job_queue.run_repeating(heat_backtest_job, interval=60, first=30,
+                                    name="heat-backtests", job_kwargs={"max_instances": 1, "coalesce": True})
         for sess in live.active_sessions():
             if (sess.get("meta") or {}).get("auto_session") and not sess["meta"].get("stopped"):
                 schedule_auto_live_session(app, sess["id"])
@@ -4079,6 +4082,82 @@ async def warm_market_caches(session) -> None:
     for broker, result in zip(("quotex", "pocket_option"), results):
         if isinstance(result, Exception):
             log.warning("Startup market cache failed for %s: %s", broker, result)
+
+
+def heat_backtest_step():
+    """Process one changed local candle store per run."""
+    saved = heat_backtests.load()
+    for broker, directory in (("quotex", backtest.DATA_DIR), ("pocket_option", backtest.PO_DATA_DIR)):
+        if not os.path.isdir(directory):
+            continue
+        pairs = sorted({f[:-7] if f.endswith(".csv.gz") else f[:-4]
+                        for f in os.listdir(directory) if f.endswith((".csv", ".csv.gz"))})
+        for pair in pairs:
+            paths = [os.path.join(directory, pair + ext) for ext in (".csv", ".csv.gz")]
+            stamp = max((os.stat(path).st_mtime_ns for path in paths if os.path.isfile(path)), default=0)
+            old = saved.get(broker, {}).get(pair, {})
+            if old.get("stamp") == stamp:
+                continue
+            try:
+                frame = backtest.load_store(pair, directory)
+                results = heat_backtests.simulate(frame) if frame is not None else []
+                score = pair_heatmap.scores(frame)
+                heat_backtests.save_pair(broker, pair, dict(stamp=stamp, heat=score, results=results,
+                                          updated=signals.now_feed().isoformat()))
+            except Exception:
+                log.exception("Heat backtest failed for %s %s", broker, pair)
+                heat_backtests.save_pair(broker, pair, dict(stamp=stamp, error=True, results=[]))
+            return
+
+
+async def heat_backtest_job(context):
+    if not accounts.maintenance_mode():
+        await asyncio.to_thread(heat_backtest_step)
+
+
+async def admin_heat_view(q, broker=None, pair_page=0, config_page=0):
+    if broker is None:
+        await show(q, "🔥 Pair Heat Backtests · Admin", InlineKeyboardMarkup([
+            [btn("Quotex", "adm:heat:quotex:0:0", "primary"),
+             btn("Pocket Option", "adm:heat:pocket_option:0:0", "primary")],
+            [btn("Back", "adm", "danger")]]))
+        return
+    data = heat_backtests.load().get(broker, {})
+    pairs = sorted(data, key=lambda p: (-(data[p].get("heat") or {}).get("heat", 0), p))
+    if not pairs:
+        await show(q, "No background results yet. Local candle history is required.", ADMIN_BACK)
+        return
+    pair_page = max(0, min(pair_page, len(pairs) - 1))
+    pair = pairs[pair_page]
+    row = data[pair]
+    results = sorted(row.get("results", []), key=lambda r: (
+        -(r["wins"] + r["losses"] >= 10),
+        -r["wins"] / (r["wins"] + r["losses"]) if r["wins"] + r["losses"] else 0,
+        -(r["wins"] + r["losses"])))
+    pages = max(1, (len(results) + 7) // 8)
+    config_page = max(0, min(config_page, pages - 1))
+    heat = row.get("heat") or {}
+    lines = [f"🔥 ADMIN HEAT BACKTEST · {broker}", f"{pair} · Pair {pair_page + 1}/{len(pairs)}",
+             f"Heat {heat.get('heat', 'N/A')} · Stab {heat.get('stability', 'N/A')} · Act {heat.get('activity', 'N/A')}",
+             "Historical next-candle simulations · pressure uses closed-candle proxy.",
+             "Fast/Pro are proxies. Pro windows share next-candle decisions.", ""]
+    for r in results[config_page * 8:(config_page + 1) * 8]:
+        n = r["wins"] + r["losses"]
+        rate = f"{100 * r['wins'] / n:.1f}%" if n else "n/a"
+        lines.append(f"{r['setting']} · Pressure {'ON' if r['pressure'] else 'OFF'}\n"
+                     f"{rate} · {r['wins']}W/{r['losses']}L")
+    if not results:
+        lines.append("No results available for this pair.")
+    lines.append(f"Settings {config_page + 1}/{pages} · Sorted by held-out win rate, ≥10 first.")
+    buttons = []
+    if pages > 1:
+        buttons.append([btn("‹ Settings", f"adm:heat:{broker}:{pair_page}:{max(0, config_page - 1)}", "primary"),
+                        btn("Settings ›", f"adm:heat:{broker}:{pair_page}:{min(pages - 1, config_page + 1)}", "primary")])
+    buttons.append([btn("‹ Pair", f"adm:heat:{broker}:{max(0, pair_page - 1)}:0", "primary"),
+                    btn("Pair ›", f"adm:heat:{broker}:{min(len(pairs) - 1, pair_page + 1)}:0", "primary")])
+    buttons.append([btn("Refresh", f"adm:heat:{broker}:{pair_page}:{config_page}", "success"),
+                    btn("Back", "adm:heat", "danger")])
+    await show(q, "\n".join(lines), InlineKeyboardMarkup(buttons))
 
 
 async def update_candle_history(context) -> None:
@@ -4142,6 +4221,7 @@ def main() -> None:
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^strategyday:(live|future):\d+$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^adm:heat:(quotex|pocket_option):\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(70|75|80|90)|auto|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|6)|report:(15|30|60)|msg:(chart|text)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
