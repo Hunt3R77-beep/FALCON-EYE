@@ -272,15 +272,78 @@ def format_result(it: dict, sess: dict, mm_lines: list[str] | None = None) -> st
     return "\n".join(lines)
 
 
-def format_partial_report(sess: dict) -> str:
-    """Show posted signals in the compact live-session list format."""
+def partial_pair_name(item: dict) -> str:
+    """Format the broker symbol compactly with its market type."""
+    symbol = str(item.get("pair") or "").strip().upper()
+    name = str(item.get("name") or "").strip().upper()
+    otc = symbol.endswith("_OTC") or name.endswith("(OTC)")
+    base = symbol.removesuffix("_OTC") if symbol else ""
+    if not base:
+        base = re.sub(r"\s*\((?:OTC|LIVE)\)$", "", name).strip()
+    if "/" not in base:
+        for quote in ("USDT", "USDC", "USD", "EUR", "GBP", "JPY", "CHF", "CAD",
+                      "AUD", "NZD", "BTC", "ETH"):
+            if base.endswith(quote) and base[:-len(quote)].isalnum():
+                base = base[:-len(quote)] + "/" + quote
+                break
+    return f"{base} ({'OTC' if otc else 'LIVE'})"
+
+
+def format_partial_report_parts(sess: dict) -> list[str]:
+    """Split posted signals into chronological parts of at most 20."""
     posted = sorted((i for i in sess["items"] if i["status"] == "sent"),
                     key=lambda i: datetime.fromisoformat(i["entry"]))
     lines = []
     for item in posted:
         entry = signals.feed_to_display(datetime.fromisoformat(item["entry"])).strftime("%H:%M")
-        lines.append(f"📌 M1 {item['name'].upper()} - {entry} - {item['side'].upper()}")
-    return "\n".join(lines) if lines else "No signals posted yet."
+        result = item.get("result") or "PENDING"
+        if result in ("DOJI", "TIE", "LOSS_TIE"):
+            label = "DOJI"
+        elif is_ignored(item) and result == "LOSS":
+            label = "⚠️ AVOID"
+        else:
+            label = signals.ICONS.get(result, "❓")
+        lines.append(f"📌 M1 {partial_pair_name(item)} - {entry} - {item['side'].upper()}  {label}")
+    if not lines:
+        return ["No signals posted yet."]
+    t = tally(sess)
+    settled = t["wins"] + t["losses"]
+    entries = [signals.feed_to_display(datetime.fromisoformat(i["entry"])) for i in posted]
+    meta = sess.get("meta") or {}
+    window = meta.get("window") or (
+        f"{entries[0]:%H:%M} - {entries[-1] + timedelta(minutes=1):%H:%M}")
+    title = "📊 PARTIAL LIVE SESSION"
+    if meta.get("partial_minutes"):
+        title += f" · {meta['partial_minutes']} MIN"
+    counts = f"Total: {t['total']} | Wins: {t['wins']} | Losses: {t['losses']}"
+    if t["ties"]:
+        counts += f" | Dojis: {t['ties']}"
+    if t["avoids"]:
+        counts += f" | Avoid: {t['avoids']}"
+    if t["nodata"]:
+        counts += f" | No result: {t['nodata']}"
+    header = [title, "▬▬ FALCON EYE SESSION REPORT ▬▬", signals.LINE,
+              f"📅 - {entries[0]:%Y-%m-%d}", f"⏱ {window} {signals.tz_label()}",
+              signals.LINE, counts]
+    if t["mtg"]:
+        header += [f"🎯 Win rate: {_rate(t['wins'], settled)} incl. MTG 1 · {_rate(t['direct'], settled)} direct",
+                   f"✅ Direct wins {t['direct']} · ✅¹ MTG 1 wins {t['mtg']}"]
+    else:
+        header.append(f"🎯 Win rate: {_rate(t['wins'], settled)}")
+    total = (len(lines) + 19) // 20
+    parts = []
+    for part in range(total):
+        content = header + [signals.LINE] if part == 0 else []
+        content += [f"📊 PART {part + 1}/{total}", *lines[part * 20:(part + 1) * 20]]
+        if part == total - 1:
+            content += [signals.LINE,
+                        f"🎯 Session accuracy: {_rate(t['wins'], settled)} ({t['wins']}W / {t['losses']}L)"]
+        parts.append("\n".join(content))
+    return parts
+
+
+def format_partial_report(sess: dict) -> str:
+    return "\n\n".join(format_partial_report_parts(sess))
 
 
 def format_report(sess: dict) -> str:
@@ -338,7 +401,7 @@ def format_message(it: dict, sess: dict | None = None) -> str:
              f"ENTRY    {entry.strftime('%I:%M %p')} ({signals.tz_label()})",
              "EXPIRY   1 MIN · 60 SEC COUNTDOWN",
              f"BROKER   {_broker_name(it)}"]
-    if it.get("setup"):
+    if it.get("setup") and not (it.get("advance_scan") or it.get("deep_scan")):
         lines.append(f"SETUP    {it['setup']}")
         if it.get("flipped"):
             lines.append("DIRECTION updated by live checks")

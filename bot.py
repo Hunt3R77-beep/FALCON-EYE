@@ -993,8 +993,6 @@ def strategy_day_rows(source):
                     "Advance Scan" if meta.get("scan_mode") == "advance" else
                     "Pro Scan" if meta.get("scan_mode") == "pro" else
                     "Fast Scan" if meta.get("scan_mode") == "fast" else "Manual / unknown")
-            if meta.get("scan_mode") == "advance" and meta.get("confirmations") in (3, 4, 5):
-                mode += f" · {meta['confirmations']}/5"
             market = meta.get("market", "both" if meta.get("auto_session") else "unknown")
             payout = "No minimum" if market == "real" else (
                 f"OTC ≥ {max(80, meta.get('min_payout') or 80)}%" if market in ("otc", "both") else "Unknown")
@@ -2557,8 +2555,8 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         state.pop("pro_window", None)
         state.pop("confirmations", None)
         state.pop("partial_minutes", None)
-        await show(q, "🔎 Deep Scan · MACD 12/26/9, EMA 9/21, ADX 14\n"
-                   "At least 2 of 3 must agree. ADX votes only when strength is at least 20. Pressure is disabled.\n"
+        await show(q, "🔎 Deep Scan\n"
+                   "Pressure is disabled.\n"
                    "Signals require at least 35 seconds of notice.\nSelect partial report interval",
                    InlineKeyboardMarkup([
             [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
@@ -2568,14 +2566,13 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         state.pop("pro_window", None)
         state.pop("confirmations", None)
         state.pop("partial_minutes", None)
-        await show(q, "🔬 Advance Scan · Select minimum indicator confirmation\n"
-                   "EMA 9/21, BB 20,2, RSI, MACD, Stoch",
+        await show(q, "🔬 Advance Scan · Select minimum confirmation",
                    InlineKeyboardMarkup([
             [btn(f"{n}/5 indicators", f"lsess:confirm:{n}", "primary") for n in (3, 4, 5)],
             [btn("Back", "lsess:auto", "danger")]]))
     elif action == "confirm" and state.get("scan_mode") == "advance":
         state["confirmations"] = int(parts[2])
-        await show(q, f"Advance Scan · {state['confirmations']}/5 confirmations required. Pressure is disabled.\n"
+        await show(q, "Advance Scan · Pressure is disabled.\n"
                    "Signals require at least 35 seconds of notice.\nSelect partial report interval",
                    InlineKeyboardMarkup([
             [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
@@ -2608,9 +2605,8 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif action == "report" and "pressure" in state and (
             state.get("scan_mode") != "advance" or state.get("confirmations") in (3, 4, 5)):
         state["partial_minutes"] = int(parts[2])
-        confirmation = f" · {state['confirmations']}/5 indicators" if state.get("scan_mode") == "advance" else ""
         await show(q, f"📡 {scan_name(state)} · {state['broker']} · {live_market_label(state)}\n"
-                   f"{pressure_label(state)}{window_label(state)}{confirmation}\n"
+                   f"{pressure_label(state)}{window_label(state)}\n"
                    f"Partial report every {state['partial_minutes']} minutes.",
                    InlineKeyboardMarkup([[btn("Start Live Session", "lsess:go", "success")],
                                          [btn("Back", "lsess:auto", "danger")]]))
@@ -2985,10 +2981,9 @@ async def timed_live_scan(context, sid, meta):
                             broker=broker, payout=signals._payout(market), strategy="deep" if deep else "advance",
                             ta_votes=agreement((market, side, votes)))
     for idx in live.append_signals(sid, [signal]):
-        requirement = "2/3 required" if deep else f"{meta.get('confirmations', 3)}/5 required"
         live.update_item(sid, idx, **({"deep_scan": True} if deep else {"advance_scan": True}),
                          post_at=signals.now_feed().isoformat(),
-                         setup=requirement + " · " + " · ".join(f"{name} {vote}" for name, vote in votes.items()))
+                         indicator_votes=votes)
         schedule_live(context.application, sid, idx)
         await live_scan_progress(context.bot, sid, 100, f"{scan_name(meta)} signal queued. Waiting for its result.")
 
@@ -3002,16 +2997,7 @@ async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         if (now - datetime.fromisoformat(meta["last_partial"])).total_seconds() < meta["partial_minutes"] * 60:
             continue
         try:
-            report = live.format_partial_report(sess)
-            chunks = []
-            current = ""
-            for line in report.splitlines():
-                if current and len(current) + 1 + len(line) > 3800:
-                    chunks.append(current)
-                    current = ""
-                current = f"{current}\n{line}" if current else line
-            if current:
-                chunks.append(current)
+            chunks = live.format_partial_report_parts(sess)
             destinations = [(sess["channel_id"], chunk) for chunk in chunks]
             if AUTO_RESULTS_GROUP_ID is not None:
                 destinations.extend((AUTO_RESULTS_GROUP_ID,
