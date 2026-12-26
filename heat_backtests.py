@@ -1,6 +1,7 @@
 """Background historical simulations. Pressure uses the last closed candle as a proxy."""
 
 import itertools
+import ast
 import json
 import os
 import threading
@@ -111,3 +112,69 @@ def simulate(df):
         record(f"Advance Scan {n}/5", signal)
     record("Deep Scan 2/3", deep)
     return results
+
+
+def ranked_setups(results, minimum=20):
+    """Rank positive held-out simulations with a conservative Wilson bound."""
+    ranked = []
+    for row in results:
+        if row["setting"].startswith("random "):
+            continue
+        n = row["wins"] + row["losses"]
+        if n < minimum or row["net"] <= 0:
+            continue
+        low, _ = backtest.wilson(row["wins"], n)
+        ranked.append((low, row))
+    return sorted(ranked, key=lambda item: (-item[0], -(item[1]["wins"] + item[1]["losses"])))
+
+
+def current_setup(frame, results, forming=True):
+    """Find the highest-ranked tested setup that signals on the latest candle."""
+    if frame is None or len(frame) < 60:
+        return None
+    signals = {}
+    for strength, row in ranked_setups(results):
+        label = row["setting"]
+        if label == "Deep Scan 2/3":
+            side, _ = deep_scan.evaluate(frame.tail(100))
+        elif label.startswith("Advance Scan "):
+            side, _ = advance_scan.evaluate(frame.tail(100), int(label.split()[2].split("/")[0]))
+        else:
+            if label in signals:
+                signal = signals[label]
+            elif label.startswith(("Fast Scan", "Pro Scan")):
+                trend, tod = backtest.sig_trend(frame), backtest.sig_tod(frame)
+                signal = trend.where(trend != 0, tod)
+                if label.startswith("Fast Scan"):
+                    signal = signal.where(signal != 0, backtest.sig_supertrend(frame))
+            else:
+                name, _, raw = label.partition(" ")
+                if name not in backtest.STRATEGIES:
+                    continue
+                try:
+                    params = dict(part.split("=", 1) for part in raw.split(",") if part)
+                    for k, v in params.items():
+                        try:
+                            params[k] = ast.literal_eval(v)
+                        except (ValueError, SyntaxError):
+                            params[k] = v
+                    signal = backtest.STRATEGIES[name][0](frame, **params)
+                except (ValueError, TypeError, SyntaxError):
+                    continue
+            signals[label] = signal
+            value = signal.iloc[-1]
+            side = "CALL" if value > 0 else "PUT" if value < 0 else None
+        if not side:
+            continue
+        if row["pressure"]:
+            if not forming:
+                continue
+            candle = frame.iloc[-1]
+            span = candle.high - candle.low
+            if span <= 0:
+                continue
+            pressure = (candle.close - candle.low) / span
+            if (side == "CALL" and pressure < .6) or (side == "PUT" and pressure > .4):
+                continue
+        return side, strength, row
+    return None

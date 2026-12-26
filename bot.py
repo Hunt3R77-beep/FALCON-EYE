@@ -377,7 +377,7 @@ def strategy_label(mode: str) -> str:
     return {"auto": "AUTO (AI) · ALL STRATEGIES", "time": "TIME OF DAY",
             "trend": "TREND", "reversal": "TREND REVERSAL", "pullback": "TREND PULLBACK", "breakout": "BREAKOUT RETEST",
             "pulse": "PULSE", "override": "OVERRIDE", "advance": "ADVANCE SCAN",
-            "deep": "DEEP SCAN"}.get(mode, "AUTO (AI)")
+            "deep": "DEEP SCAN", "autoheat": "AUTO HEATMAP"}.get(mode, "AUTO (AI)")
 
 
 def strategy_text(st: dict) -> str:
@@ -1404,7 +1404,7 @@ class AdvanceNoticeExpired(Exception):
 
 
 def check_advance_notice(item):
-    if (item.get("advance_scan") or item.get("deep_scan")) and (
+    if (item.get("advance_scan") or item.get("deep_scan") or item.get("auto_heat_scan")) and (
             datetime.fromisoformat(item["entry"]) - signals.now_feed()).total_seconds() < 35:
         raise AdvanceNoticeExpired
 
@@ -2500,7 +2500,7 @@ live_session_setup = {}
 
 
 def scan_name(meta) -> str:
-    return {"pro": "Pro Scan", "advance": "Advance Scan", "deep": "Deep Scan"}.get(
+    return {"pro": "Pro Scan", "advance": "Advance Scan", "deep": "Deep Scan", "autoheat": "Auto Heatmap"}.get(
         meta.get("scan_mode"), "Fast Scan")
 
 
@@ -2509,6 +2509,8 @@ def pressure_on(meta) -> bool:
 
 
 def pressure_label(meta) -> str:
+    if meta.get("scan_mode") == "autoheat":
+        return "Pressure: automatic"
     return f"Pressure {'ON' if pressure_on(meta) else 'OFF'}"
 
 
@@ -2525,6 +2527,14 @@ async def show_live_pair_options(q, state):
         [btn("🎯 Payout", "lsess:payout", "primary"), btn("🔥 Heatmap Auto", "lsess:heat:0", "primary")],
         [btn("Auto · Continue", "lsess:auto", "success")],
         [btn("Back", f"lsess:broker:{state['broker']}", "danger")]]))
+
+
+async def show_live_strategies(q):
+    await show(q, "Select scan mode", InlineKeyboardMarkup([
+        [btn("🔥 Auto Heatmap", "lsess:bestheat", "success")],
+        [btn("⚡ Fast Scan", "lsess:ai", "primary"), btn("💎 Pro Scan", "lsess:pro", "primary")],
+        [btn("🔬 Advance Scan", "lsess:advance", "primary"), btn("🔎 Deep Scan", "lsess:deep", "primary")],
+        [btn("Back", "lsess:payout", "danger")]]))
 
 
 _pair_heat_cache = {}
@@ -2703,17 +2713,17 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         broker = state["broker"]
         state.clear()
         state.update(broker=broker, market=parts[2])
-        state["min_payout"] = 0 if parts[2] == "real" else 80
-        await show_live_pair_options(q, state)
+        await show(q, "Select payout", InlineKeyboardMarkup([
+            [btn("No minimum", "lsess:pay:0", "primary")] if parts[2] == "real" else
+            [btn(f"{p}%", f"lsess:pay:{p}", "primary") for p in (80, 90)],
+            [btn("Back", f"lsess:broker:{broker}", "danger")]]))
     elif action == "pairs" and state.get("market") in ("otc", "real", "both"):
         await show_live_pair_options(q, state)
     elif action == "payout" and state.get("market") in ("otc", "real", "both"):
-        if state["market"] == "real":
-            await show_live_pair_options(q, state)
-        else:
-            await show(q, "Select OTC minimum payout", InlineKeyboardMarkup([
-                [btn(f"{p}%", f"lsess:pay:{p}", "primary") for p in (80, 90)],
-                [btn("Back", "lsess:pairs", "danger")]]))
+        await show(q, "Select payout", InlineKeyboardMarkup([
+            [btn("No minimum", "lsess:pay:0", "primary")] if state["market"] == "real" else
+            [btn(f"{p}%", f"lsess:pay:{p}", "primary") for p in (80, 90)],
+            [btn("Back", f"lsess:broker:{state['broker']}", "danger")]]))
     elif action == "heat" and state.get("market") in ("otc", "real", "both"):
         state["pair_mode"] = "heat_auto"
         state.pop("scan_pairs", None)
@@ -2726,21 +2736,29 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         await show_live_pair_options(q, state)
     elif action in ("color", "addcolor", "pick", "allpairs", "clearpairs") and state.get("market") in ("otc", "real", "both"):
         await show_live_pair_options(q, state)
-    elif action == "pay" and state.get("market") in ("otc", "both"):
+    elif action == "pay" and state.get("market") in ("otc", "real", "both"):
+        if (state["market"] == "real") != (parts[2] == "0"):
+            await q.answer("Select a valid payout for this market.", show_alert=True)
+            return
         state["min_payout"] = int(parts[2])
         state.pop("scan_pairs", None)
         state.pop("heat_snapshot", None)
         state.pop("heat_data", None)
-        await show_live_pair_options(q, state)
+        await show_live_strategies(q)
+    elif action == "bestheat" and "min_payout" in state:
+        state.update(scan_mode="autoheat", pair_mode="heat_auto", pressure=False)
+        state.pop("partial_minutes", None)
+        await show(q, "Auto Heatmap · Best tested setup\nPressure is selected automatically.\nSelect partial report interval",
+                   InlineKeyboardMarkup([
+            [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
+            [btn("Back", "lsess:auto", "danger")]]))
     elif action == "auto" and "min_payout" in state:
         if state.get("pair_mode") != "heat_auto" and state.get("scan_pairs") == []:
             await q.answer("Select at least one pair in the heatmap.", show_alert=True)
             return
-        await show(q, "Select strategy", InlineKeyboardMarkup([
-            [btn("⚡ Fast Scan", "lsess:ai", "success"), btn("💎 Pro Scan 80%+", "lsess:pro", "primary")],
-            [btn("🔬 Advance Scan", "lsess:advance", "primary"), btn("🔎 Deep Scan", "lsess:deep", "primary")],
-            [btn("Back", "lsess:start", "danger")]]))
+        await show_live_strategies(q)
     elif action == "deep" and "min_payout" in state:
+        state.pop("pair_mode", None)
         state.update(scan_mode="deep")
         state.pop("pressure", None)
         state.pop("pro_window", None)
@@ -2753,6 +2771,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
             [btn("Back", "lsess:auto", "danger")]]))
     elif action == "advance" and "min_payout" in state:
+        state.pop("pair_mode", None)
         state.update(scan_mode="advance")
         state.pop("pressure", None)
         state.pop("pro_window", None)
@@ -2772,6 +2791,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
             [btn("Back", "lsess:advance", "danger")]]))
     elif action == "pro" and "min_payout" in state:
+        state.pop("pair_mode", None)
         state["scan_mode"] = "pro"
         state.pop("pressure", None)
         await show(q, "Pro Scan · entry window\nA signal's entry must start within this window.",
@@ -2781,6 +2801,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif (action == "ai" and "min_payout" in state) or (action == "win" and state.get("scan_mode") == "pro"):
         if action == "ai":
             state["scan_mode"] = "fast"
+            state.pop("pair_mode", None)
             state.pop("pro_window", None)
             state.pop("pressure", None)
         else:
@@ -3119,6 +3140,9 @@ async def _auto_live_scan(context, sid) -> None:
         return                                   # one signal at a time: wait for its result
     meta = sess["meta"]
     broker = meta["broker"]
+    if meta.get("scan_mode") == "autoheat":
+        await best_heat_live_scan(context, sid, meta)
+        return
     if meta.get("scan_mode") in ("advance", "deep"):
         await timed_live_scan(context, sid, meta)
         return
@@ -3161,6 +3185,109 @@ async def _auto_live_scan(context, sid) -> None:
                                  f"Scan error: {type(exc).__name__}: {str(exc)[:150]}. Retrying.")
 
 
+_timed_progress_tasks = {}
+_timed_progress_last = {}
+_heat_results_cache = None
+
+
+def evaluate_heat_candidate(broker, pair, frame, minute, results):
+    directory = backtest.PO_DATA_DIR if broker == "pocket_option" else backtest.DATA_DIR
+    history = backtest.load_store(pair, directory)
+    data = pd.concat([history, frame]) if history is not None else frame.copy()
+    data = data[~data.index.duplicated(keep="last")].sort_index().tail(20160)
+    data["dir"] = (data.close > data.open).astype(int) - (data.close < data.open).astype(int)
+    return heat_backtests.current_setup(data, results, forming=minute in frame.index)
+
+
+async def best_heat_live_scan(context, sid, meta):
+    global _heat_results_cache
+    now = signals.now_feed()
+    entry = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    if (entry - now).total_seconds() < 48:
+        return
+    session = context.application.bot_data["session"]
+    broker = meta["broker"]
+    try:
+        markets = await asyncio.wait_for(feed.get_open_markets(session, broker), timeout=4)
+        pairs = await get_live_scan_pairs(session, markets, meta)
+        if not _heat_results_cache or time.monotonic() - _heat_results_cache[0] > 60:
+            data = await asyncio.to_thread(heat_backtests.load)
+            _heat_results_cache = (time.monotonic(), data)
+        saved = _heat_results_cache[1].get(broker, {})
+    except Exception:
+        log.exception("Auto Heatmap lookup failed for session %s", sid)
+        return
+    pairs = [p for p in pairs if saved.get(p["symbol"], {}).get("status") == "complete"]
+    ceilings = {}
+    for pair in pairs:
+        ranked = heat_backtests.ranked_setups(saved[pair["symbol"]].get("results", []))
+        ceilings[pair["symbol"]] = ranked[0][0] if ranked else 0
+    pairs = sorted((p for p in pairs if ceilings[p["symbol"]] > 0),
+                   key=lambda p: (-ceilings[p["symbol"]], p["symbol"]))
+    if not pairs:
+        return
+    cursor = meta.get("cursor", 0) % len(pairs)
+    candidates = []
+    for _ in range(len(pairs)):
+        remaining = (entry - signals.now_feed()).total_seconds() - 43
+        if remaining < 1:
+            break
+        current = live.get(sid)
+        if not current or current["meta"].get("stopped") or has_queued_signal(current) or awaiting_result(current):
+            return
+        market = pairs[cursor]
+        cursor = (cursor + 1) % len(pairs)
+        live.update_session_meta(sid, cursor=cursor)
+        try:
+            frame, minute = await asyncio.wait_for(candle_frame(session, broker, market["symbol"]),
+                                                   timeout=min(3, remaining))
+            if frame is None or frame.empty or frame.index[-1] < minute - pd.Timedelta(minutes=1):
+                continue
+            remaining = (entry - signals.now_feed()).total_seconds() - 40
+            if remaining < 1:
+                break
+            match = await asyncio.wait_for(asyncio.to_thread(
+                evaluate_heat_candidate, broker, market["symbol"], frame, minute,
+                saved[market["symbol"]].get("results", [])), timeout=min(3, remaining))
+            if match:
+                side, strength, setting = match
+                candidates.append((strength, market, side, setting))
+        except Exception as exc:
+            log.debug("Auto Heatmap skipped %s: %r", market["symbol"], exc)
+    if not candidates or (entry - signals.now_feed()).total_seconds() < 40:
+        return
+    current = live.get(sid)
+    if not current or current["meta"].get("stopped") or has_queued_signal(current) or awaiting_result(current):
+        return
+    _, market, side, setting = max(candidates, key=lambda c: c[0])
+    signal = signals.Signal(market["symbol"], entry.isoformat(), side, name=signals.pretty_name(market),
+                            broker=broker, payout=signals._payout(market), strategy="autoheat")
+    for idx in live.append_signals(sid, [signal]):
+        live.update_item(sid, idx, auto_heat_scan=True, tested_setting=setting,
+                         post_at=signals.now_feed().isoformat())
+        schedule_live(context.application, sid, idx)
+        await live_scan_progress(context.bot, sid, 100, "Auto Heatmap signal queued. Waiting for its result.")
+
+
+def timed_pair_progress(bot, sid, pair, number, total):
+    now = time.monotonic()
+    task = _timed_progress_tasks.get(sid)
+    if (task and not task.done()) or now - _timed_progress_last.get(sid, -100) < 2:
+        return
+    _timed_progress_last[sid] = now
+    _timed_progress_tasks[sid] = asyncio.create_task(
+        live_scan_progress(bot, sid, int(100 * number / total),
+                           f"Scanning {pair} · pair {number}/{total}"))
+
+
+async def finish_timed_progress(bot, sid, detail):
+    task = _timed_progress_tasks.pop(sid, None)
+    if task:
+        await task
+    _timed_progress_last.pop(sid, None)
+    await live_scan_progress(bot, sid, 100, detail)
+
+
 async def timed_live_scan(context, sid, meta):
     """Scan for the next M1 open while enough posting time remains."""
     deep = meta.get("scan_mode") == "deep"
@@ -3188,7 +3315,9 @@ async def timed_live_scan(context, sid, meta):
         current = live.get(sid)
         if not current or current["meta"].get("stopped") or has_queued_signal(current) or awaiting_result(current):
             return
+        number = cursor + 1
         market = pairs[cursor]
+        timed_pair_progress(context.bot, sid, market["symbol"], number, len(pairs))
         cursor = (cursor + 1) % len(pairs)
         live.update_session_meta(sid, cursor=cursor)
         try:
@@ -3222,7 +3351,7 @@ async def timed_live_scan(context, sid, meta):
             live.update_item(sid, idx, **({"deep_scan": True} if deep else {"advance_scan": True}),
                              post_at=signals.now_feed().isoformat(), indicator_votes=votes)
             schedule_live(context.application, sid, idx)
-            await live_scan_progress(context.bot, sid, 100, f"{scan_name(meta)} signal queued. Waiting for its result.")
+            await finish_timed_progress(context.bot, sid, f"{scan_name(meta)} signal queued. Waiting for its result.")
             return
 
 
@@ -3252,7 +3381,7 @@ async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def schedule_auto_live_session(app, sid):
     meta = (live.get(sid) or {}).get("meta") or {}
-    interval = 5 if meta.get("scan_mode") in ("advance", "deep") else 20
+    interval = 5 if meta.get("scan_mode") in ("advance", "deep", "autoheat") else 20
     app.job_queue.run_repeating(auto_live_session_job, interval=interval, first=1,
                                data={"sid": sid}, name=f"autosession:{sid}",
                                job_kwargs={"max_instances": 1, "coalesce": True})
@@ -4263,7 +4392,7 @@ def main() -> None:
     app.add_handler(CommandHandler("checker", checker_cmd))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^strategyday:(live|future):\d+$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^adm:heat:(quotex|pocket_option):\d+:\d+$"))
-    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(70|75|80|90)|auto|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|6)|report:(15|30|60)|msg:(chart|text)|go)$"))
+    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|auto|bestheat|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|6)|report:(15|30|60)|msg:(chart|text)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
