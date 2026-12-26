@@ -2365,6 +2365,18 @@ def scan_name(meta) -> str:
     return "Pro Scan" if meta.get("scan_mode") == "pro" else "Fast Scan"
 
 
+def pressure_on(meta) -> bool:
+    return meta.get("pressure", meta.get("scan_mode") != "pro")   # sessions started before this option
+
+
+def pressure_label(meta) -> str:
+    return f"Pressure {'ON' if pressure_on(meta) else 'OFF'}"
+
+
+def window_label(meta) -> str:
+    return f" · {meta.get('pro_window', 6)} min entry window" if meta.get("scan_mode") == "pro" else ""
+
+
 async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = update.callback_query
     user = update.effective_user
@@ -2397,14 +2409,35 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         await show(q, "Select strategy", InlineKeyboardMarkup([
             [btn("⚡ Fast Scan", "lsess:ai", "success"), btn("💎 Pro Scan 80%+", "lsess:pro", "primary")],
             [btn("Back", "lsess:start", "danger")]]))
-    elif action in ("ai", "pro") and "min_payout" in state:
-        state["scan_mode"] = "pro" if action == "pro" else "fast"
+    elif action == "pro" and "min_payout" in state:
+        state["scan_mode"] = "pro"
+        state.pop("pressure", None)
+        await show(q, "Pro Scan · entry window\nA signal's entry must start within this window.",
+                   InlineKeyboardMarkup([
+            [btn("3 min", "lsess:win:3", "success"), btn("6 min", "lsess:win:6", "primary")],
+            [btn("Back", "lsess:auto", "danger")]]))
+    elif (action == "ai" and "min_payout" in state) or (action == "win" and state.get("scan_mode") == "pro"):
+        if action == "ai":
+            state["scan_mode"] = "fast"
+            state.pop("pro_window", None)
+            state.pop("pressure", None)
+        else:
+            state["pro_window"] = int(parts[2])
+        await show(q, f"{scan_name(state)} · pressure check\n"
+                   "ON: running-candle pressure can change the direction before posting.\n"
+                   "OFF: Trend/Time keep their direction; Pulse follows the Supertrend line.",
+                   InlineKeyboardMarkup([
+            [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
+            [btn("Back", "lsess:pro" if action == "win" else "lsess:auto", "danger")]]))
+    elif action == "pr" and "scan_mode" in state:
+        state["pressure"] = parts[2] == "on"
         await show(q, "Select partial report interval", InlineKeyboardMarkup([
             [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
             [btn("Back", "lsess:auto", "danger")]]))
-    elif action == "report" and "min_payout" in state:
+    elif action == "report" and "pressure" in state:
         state["partial_minutes"] = int(parts[2])
         await show(q, f"📡 {scan_name(state)} · {state['broker']} · minimum payout {state['min_payout']}%\n"
+                   f"{pressure_label(state)}{window_label(state)}\n"
                    f"Partial report every {state['partial_minutes']} minutes.",
                    InlineKeyboardMarkup([[btn("Start Live Session", "lsess:go", "success")],
                                          [btn("Back", "lsess:auto", "danger")]]))
@@ -2415,7 +2448,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         try:
             await context.bot.send_message(acct["channel_id"],
                 f"📡 LIVE SESSION CONNECTED\nBroker: {state['broker'].replace('_', ' ').upper()}\n"
-                f"Minimum payout: {state['min_payout']}%\n{scan_name(state)} started.")
+                f"Minimum payout: {state['min_payout']}%\n{scan_name(state)} started · {pressure_label(state)}{window_label(state)}.")
         except Exception:
             log.exception("Could not connect live session channel for user %s", user.id)
             await q.answer("Cannot post to the channel. Connect the channel and check bot permissions first.", show_alert=True)
@@ -2588,7 +2621,7 @@ async def queue_best_setup(context, sid, pool, pulse_pair: str | None = None,
         for idx in live.append_signals(sid, [replace(best)]):
             live.update_item(sid, idx, setup="+".join(names), history_n=best.oos_n if score[0] else 0,
                              original_side=best.side, flipped=False, pressure_only=True, pulse_only=not score[0],
-                             keep_direction=scan_name(sess["meta"]) == "Pro Scan",
+                             use_pressure=pressure_on(sess["meta"]),
                              post_at=(entry - timedelta(seconds=POST_LEAD)).isoformat())
             schedule_live(context.application, sid, idx)
             await live_scan_progress(context.bot, sid, 100,
@@ -2616,12 +2649,13 @@ async def apply_pressure(context, sid, idx) -> None:
     """Running-candle pressure decides the direction. If it is neutral or missing, Pulse follows the
     Supertrend line colour (green = CALL, red = PUT) and other signals keep their direction."""
     sess, it = live.get(sid), live.item(sid, idx)
-    if (not sess or not it or it["status"] != "pending" or it.get("locked")
-            or it.get("keep_direction")):            # Pro Scan: the percentage belongs to this side
+    if not sess or not it or it["status"] != "pending" or it.get("locked"):
         return
     session = context.application.bot_data["session"]
     try:
-        side = await running_pressure(session, it["broker"], it["pair"])
+        side = None
+        if it.get("use_pressure", True):
+            side = await running_pressure(session, it["broker"], it["pair"])
         if side not in ("CALL", "PUT") and it.get("pulse_only"):
             side = await current_supertrend(session, it["broker"], it["pair"])
     except Exception as exc:
@@ -2651,7 +2685,7 @@ async def _auto_live_scan(context, sid) -> None:
     meta = sess["meta"]
     broker = meta["broker"]
     pro = scan_name(meta) == "Pro Scan"         # measured history only: no Pulse
-    horizon = LIVE_HORIZON_MINUTES              # 3 minutes for both scan modes
+    horizon = meta.get("pro_window", 6) if pro else LIVE_HORIZON_MINUTES   # Pro: 3 or 6, Fast: 3
     session = context.application.bot_data["session"]
     try:
         markets_now = await feed.get_open_markets(session, broker)
@@ -3591,7 +3625,7 @@ def main() -> None:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
-    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|broker:(quotex|pocket_option)|pay:(70|75|80|90)|auto|ai|pro|report:(15|30|60)|go)$"))
+    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|broker:(quotex|pocket_option)|pay:(70|75|80|90)|auto|ai|pro|pr:(on|off)|win:(3|6)|report:(15|30|60)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
