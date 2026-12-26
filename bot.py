@@ -2516,7 +2516,7 @@ def window_label(meta) -> str:
 
 async def show_live_pair_options(q, state):
     selected = state.get("scan_pairs")
-    selection = ("Auto Heat · heat ≥85" if state.get("pair_mode") == "heat_auto" else
+    selection = ("Auto Heat · ≥80 or top 8" if state.get("pair_mode") == "heat_auto" else
                  "All eligible pairs" if selected is None else f"{len(selected)} pairs selected")
     await show(q, f"📡 Live Session · {live_market_label(state)}\n{selection}\nSelect pair options",
                InlineKeyboardMarkup([
@@ -2588,7 +2588,7 @@ async def show_live_heatmap(q, context, state, page):
     seconds = 60 - now.second
     lines = ["💎 PAIR HEATMAP 💎", live_market_label(state),
              "🟢 Heat ≥85   🟡 70–84   🔴 <70   ⚪ Unavailable",
-             f"Mode: {'Auto Heat · ≥85' if state.get('pair_mode') == 'heat_auto' else 'Manual Pairs'}",
+             f"Mode: {'Auto Heat · ≥80 or top 8' if state.get('pair_mode') == 'heat_auto' else 'Manual Pairs'}",
              f"⏱ Next M1 open in {seconds}s", ""]
     snapshot = []
     selected = state.get("scan_pairs")
@@ -2596,6 +2596,7 @@ async def show_live_heatmap(q, context, state, page):
         snapshot.append(dict(symbol=item["symbol"], color=pair_heatmap.color(heat.get(item["symbol"])),
                              name=signals.pretty_name(item)))
     state["heat_snapshot"] = snapshot
+    auto_symbols = auto_heat_symbols(heat, [item["symbol"] for item in pairs])
     for index in range(page * 15, min((page + 1) * 15, len(pairs))):
         item = pairs[index]
         payout = signals._payout(item) if item.get("payout_percent") is not None else None
@@ -2604,7 +2605,7 @@ async def show_live_heatmap(q, context, state, page):
         icon = {"w": "⚪", "g": "🟢", "y": "🟡", "r": "🔴"}[snapshot[index]["color"]]
         name = live.partial_pair_name(dict(pair=item["symbol"], name=signals.pretty_name(item)))
         payout_text = f"{payout:g}%" if payout is not None else "N/A"
-        checked = (snapshot[index]["color"] == "g" if state.get("pair_mode") == "heat_auto" else
+        checked = (item["symbol"] in auto_symbols if state.get("pair_mode") == "heat_auto" else
                    selected is None or item["symbol"] in selected)
         metrics = (f"heat {score['heat']} · stab {score['stability']} · act {score['activity']:.2f}"
                    f" · agree {score['agreement']}/6"
@@ -2620,7 +2621,7 @@ async def show_live_heatmap(q, context, state, page):
     lines.append(f"Page {page + 1}/{pages} · {len(pairs)} pairs")
     lines.append("Choose Auto Heat or select pairs manually.")
     lines.append("Best strategy uses 7-day records with at least 5 decisions.")
-    buttons = [[btn("🔥 Auto Heat ≥85", "lsess:pairmode:auto", "success"),
+    buttons = [[btn("🔥 Auto Heat", "lsess:pairmode:auto", "success"),
                 btn("📝 Manual Pairs", "lsess:pairmode:manual", "primary")],
                [btn(f"Only {icon}", f"lsess:color:{color}", "primary")
                 for color, icon in (("g", "🟢"), ("y", "🟡"), ("r", "🔴"), ("w", "⚪"))],
@@ -2905,6 +2906,12 @@ def live_scan_pairs(markets, meta):
 _auto_heat_sets = {}
 
 
+def auto_heat_symbols(heat, symbols):
+    ranked = sorted((symbol for symbol in symbols if symbol in heat),
+                    key=lambda symbol: (-heat[symbol]["heat"], symbol))
+    return set(ranked[:8]) | {symbol for symbol in ranked if heat[symbol]["heat"] >= 80}
+
+
 async def get_live_scan_pairs(session, markets, meta):
     if meta.get("pair_mode") != "heat_auto":
         return live_scan_pairs(markets, meta)
@@ -2916,7 +2923,8 @@ async def get_live_scan_pairs(session, markets, meta):
     else:
         heat = await load_pair_heat(session, meta["broker"], pairs)
         _auto_heat_sets[key] = (time.monotonic(), heat)
-    return sorted((item for item in pairs if heat.get(item["symbol"], {}).get("heat", 0) >= 85),
+    selected = auto_heat_symbols(heat, [item["symbol"] for item in pairs])
+    return sorted((item for item in pairs if item["symbol"] in selected),
                   key=lambda item: (-heat[item["symbol"]]["heat"], item["symbol"]))
 
 
