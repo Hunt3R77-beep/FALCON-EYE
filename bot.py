@@ -1450,9 +1450,7 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 except Exception:
                     log.exception("live direction sticker failed for session %s signal %s", sid, idx)
             caption = live.format_message(it, sess)
-            advance_text = (it.get("advance_scan") or it.get("deep_scan")) and (
-                datetime.fromisoformat(it["entry"]) - signals.now_feed()).total_seconds() < 50
-            if ignored or advance_text or (sess.get("meta") or {}).get("message_mode") == "text":
+            if ignored or (sess.get("meta") or {}).get("message_mode") == "text":
                 check_advance_notice(it)
                 await context.bot.send_message(sess["channel_id"], caption)
             else:
@@ -2605,12 +2603,20 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif action == "report" and "pressure" in state and (
             state.get("scan_mode") != "advance" or state.get("confirmations") in (3, 4, 5)):
         state["partial_minutes"] = int(parts[2])
+        state.pop("message_mode", None)
+        await show(q, "Select message mode for signals and results", InlineKeyboardMarkup([
+            [btn("🖼 Chart image", "lsess:msg:chart", "primary"), btn("📝 Text only", "lsess:msg:text", "primary")],
+            [btn("Back", "lsess:auto", "danger")]]))
+    elif action == "msg" and "partial_minutes" in state:
+        state["message_mode"] = parts[2]
+        mode_label = "Chart image" if parts[2] == "chart" else "Text only"
         await show(q, f"📡 {scan_name(state)} · {state['broker']} · {live_market_label(state)}\n"
                    f"{pressure_label(state)}{window_label(state)}\n"
-                   f"Partial report every {state['partial_minutes']} minutes.",
+                   f"Partial report every {state['partial_minutes']} minutes.\n"
+                   f"Signals and results: {mode_label}",
                    InlineKeyboardMarkup([[btn("Start Live Session", "lsess:go", "success")],
-                                         [btn("Back", "lsess:auto", "danger")]]))
-    elif action == "go" and "partial_minutes" in state and (
+                                         [btn("Back", f"lsess:report:{state['partial_minutes']}", "danger")]]))
+    elif action == "go" and "partial_minutes" in state and state.get("message_mode") in ("chart", "text") and (
             state.get("scan_mode") != "advance" or state.get("confirmations") in (3, 4, 5)):
         if any((s.get("meta") or {}).get("auto_session") for s in live.active_sessions(user.id)):
             await q.answer("An automatic live session is already running.", show_alert=True)
@@ -2938,54 +2944,43 @@ async def timed_live_scan(context, sid, meta):
     if not pairs or (entry - signals.now_feed()).total_seconds() < 40:
         return
     cursor = meta.get("cursor", 0) % len(pairs)
-    pairs = pairs[cursor:] + pairs[:cursor]
-    semaphore = asyncio.Semaphore(feed.MAX_PARALLEL)
-
-    async def inspect_pair(market):
-        async with semaphore:
-            try:
-                frame, minute = await candle_frame(session, broker, market["symbol"])
-                if frame is None or frame.empty or frame.index[-1] < minute - pd.Timedelta(minutes=1):
-                    return None
-                side, votes = (deep_scan.evaluate(frame) if deep else
-                               advance_scan.evaluate(frame, meta.get("confirmations", 3)))
-                if side:
-                    return market, side, votes
-            except Exception as exc:
-                log.debug("Timed scan skipped %s: %r", market["symbol"], exc)
-        return None
-
-    tasks = [asyncio.create_task(inspect_pair(market)) for market in pairs]
-    try:
-        done, _ = await asyncio.wait(tasks, timeout=6)
-        candidates = [task.result() for task in tasks if task in done and not task.cancelled()
-                      and task.result() is not None]
-    finally:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-    live.update_session_meta(sid, cursor=cursor + max(1, len(done)))
-    if not candidates or (entry - signals.now_feed()).total_seconds() < 40:
-        return
-    current = live.get(sid)
-    if not current or current["meta"].get("stopped") or has_queued_signal(current) or awaiting_result(current):
-        return
-    def agreement(candidate):
-        _, side, votes = candidate
+    for _ in range(len(pairs)):
+        remaining = (entry - signals.now_feed()).total_seconds() - 40
+        if remaining < 1:
+            break
+        current = live.get(sid)
+        if not current or current["meta"].get("stopped") or has_queued_signal(current) or awaiting_result(current):
+            return
+        market = pairs[cursor]
+        cursor = (cursor + 1) % len(pairs)
+        live.update_session_meta(sid, cursor=cursor)
+        try:
+            frame, minute = await asyncio.wait_for(
+                candle_frame(session, broker, market["symbol"]), timeout=min(3, remaining))
+            if frame is None or frame.empty or frame.index[-1] < minute - pd.Timedelta(minutes=1):
+                continue
+            side, votes = (deep_scan.evaluate(frame) if deep else
+                           advance_scan.evaluate(frame, meta.get("confirmations", 3)))
+        except Exception as exc:
+            log.debug("Timed scan skipped %s: %r", market["symbol"], exc)
+            continue
+        if not side:
+            continue
+        if (entry - signals.now_feed()).total_seconds() < 40:
+            return
+        current = live.get(sid)
+        if not current or current["meta"].get("stopped") or has_queued_signal(current) or awaiting_result(current):
+            return
         direction = "BUY" if side == "CALL" else "SELL"
-        return sum(v == direction for v in votes.values())
-    market, side, votes = max(candidates, key=agreement)
-    symbol = market["symbol"]
-    signal = signals.Signal(symbol, entry.isoformat(), side, name=signals.pretty_name(market),
-                            broker=broker, payout=signals._payout(market), strategy="deep" if deep else "advance",
-                            ta_votes=agreement((market, side, votes)))
-    for idx in live.append_signals(sid, [signal]):
-        live.update_item(sid, idx, **({"deep_scan": True} if deep else {"advance_scan": True}),
-                         post_at=signals.now_feed().isoformat(),
-                         indicator_votes=votes)
-        schedule_live(context.application, sid, idx)
-        await live_scan_progress(context.bot, sid, 100, f"{scan_name(meta)} signal queued. Waiting for its result.")
+        signal = signals.Signal(market["symbol"], entry.isoformat(), side, name=signals.pretty_name(market),
+                                broker=broker, payout=signals._payout(market), strategy="deep" if deep else "advance",
+                                ta_votes=sum(v == direction for v in votes.values()))
+        for idx in live.append_signals(sid, [signal]):
+            live.update_item(sid, idx, **({"deep_scan": True} if deep else {"advance_scan": True}),
+                             post_at=signals.now_feed().isoformat(), indicator_votes=votes)
+            schedule_live(context.application, sid, idx)
+            await live_scan_progress(context.bot, sid, 100, f"{scan_name(meta)} signal queued. Waiting for its result.")
+            return
 
 
 async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -3900,7 +3895,7 @@ def main() -> None:
     app.add_handler(CommandHandler("future", future_cmd))
     app.add_handler(CommandHandler("checker", checker_cmd))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^strategyday:(live|future):\d+$"))
-    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|broker:(quotex|pocket_option)|market:(otc|real|both)|pay:(70|75|80|90)|auto|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|6)|report:(15|30|60)|go)$"))
+    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|broker:(quotex|pocket_option)|market:(otc|real|both)|pay:(70|75|80|90)|auto|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|6)|report:(15|30|60)|msg:(chart|text)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
