@@ -264,11 +264,23 @@ def format_result(it: dict, sess: dict, mm_lines: list[str] | None = None) -> st
     if it.get("price_open") is not None or it.get("price_close") is not None:
         lines.append(f"PRICE    {_price(it.get('price_open'))} → {_price(it.get('price_close'))}")
     lines += [f"BROKER   {_broker_name(it)}", f"PAYOUT   {float(it.get('payout') or 0):.0f}%",
-              signals.LINE, f"📊 SESSION  {t['done']} settled · {t['wins']} wins · {t['losses']} losses · {t['avoids']} avoid"]
+              signals.LINE, f"📊 SESSION  {t['done']} settled · {t['wins']} wins · {t['losses']} losses · {t['avoids']} avoid",
+              f"🎯 WIN RATE  {_rate(t['wins'], t['wins'] + t['losses'])}"]
     if mm_lines:
         lines += [signals.LINE, "💰 FALCON MM · NEXT TRADE", *mm_lines]
     lines.append(f"🕊 {signals.BOT_NAME}")
     return "\n".join(lines)
+
+
+def format_partial_report(sess: dict) -> str:
+    """Show posted signals in the compact live-session list format."""
+    posted = sorted((i for i in sess["items"] if i["status"] == "sent"),
+                    key=lambda i: datetime.fromisoformat(i["entry"]))
+    lines = []
+    for item in posted:
+        entry = signals.feed_to_display(datetime.fromisoformat(item["entry"])).strftime("%H:%M")
+        lines.append(f"📌 M1 {item['name'].upper()} - {entry} - {item['side'].upper()}")
+    return "\n".join(lines) if lines else "No signals posted yet."
 
 
 def format_report(sess: dict) -> str:
