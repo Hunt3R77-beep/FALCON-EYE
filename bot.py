@@ -1378,7 +1378,8 @@ async def sync_live_pnl(sid: int, session) -> list[str]:
         await pnl.refresh_all(user_id, session)
     except Exception:
         log.exception("Falcon MM refresh failed for live session %s", sid)
-    return pnl.next_trade_lines(user_id)
+    balance = pnl.replay(pnl.account(user_id))["balance"]      # includes the result just recorded
+    return [f"💵 Balance: {pnl.money(balance)}", *pnl.next_trade_lines(user_id)]
 
 
 def schedule_live(app, sid: int, idx: int) -> None:
@@ -2531,8 +2532,6 @@ def pressure_on(meta) -> bool:
 def pressure_label(meta) -> str:
     if meta.get("scan_mode") == "autoheat":
         return "Pressure: automatic"
-    if meta.get("scan_mode") in ("advance", "deep"):
-        return "Indicator scan"
     return f"Pressure {'ON' if pressure_on(meta) else 'OFF'}"
 
 
@@ -2788,12 +2787,16 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         await show_live_strategies(q)
     elif action == "deep" and "min_payout" in state:
         state.pop("pair_mode", None)
-        state.update(scan_mode="deep", pressure=False)
+        state.update(scan_mode="deep")
+        state.pop("pressure", None)
         state.pop("pro_window", None)
         state.pop("confirmations", None)
         state.pop("partial_minutes", None)
-        await show(q, "🔎 Deep Scan · Select partial report interval", InlineKeyboardMarkup([
-            [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
+        await show(q, "🔎 Deep Scan · Select pressure mode\n"
+                   "ON requires candle pressure to confirm the direction.\n"
+                   "OFF uses the scan direction alone.",
+                   InlineKeyboardMarkup([
+            [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
             [btn("Back", "lsess:auto", "danger")]]))
     elif action == "advance" and "min_payout" in state:
         state.pop("pair_mode", None)
@@ -2808,9 +2811,12 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             [btn("Back", "lsess:auto", "danger")]]))
     elif action == "confirm" and state.get("scan_mode") == "advance":
         state["confirmations"] = int(parts[2])
-        state["pressure"] = False
-        await show(q, "🔬 Advance Scan · Select partial report interval", InlineKeyboardMarkup([
-            [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
+        state.pop("pressure", None)
+        await show(q, "Advance Scan · Select pressure mode\n"
+                   "ON requires candle pressure to confirm the direction.\n"
+                   "OFF uses the scan direction alone.",
+                   InlineKeyboardMarkup([
+            [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
             [btn("Back", "lsess:advance", "danger")]]))
     elif action == "pro" and "min_payout" in state:
         state.pop("pair_mode", None)
@@ -2835,7 +2841,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
             [btn("Back", "lsess:pro" if action == "win" else "lsess:auto", "danger")]]))
     elif action == "pr" and "scan_mode" in state:
-        state["pressure"] = parts[2] == "on" and state["scan_mode"] not in ("advance", "deep")
+        state["pressure"] = parts[2] == "on"
         back = ("lsess:deep" if state["scan_mode"] == "deep" else
                 f"lsess:confirm:{state['confirmations']}" if state["scan_mode"] == "advance" and
                 state.get("confirmations") in (3, 4, 5) else "lsess:auto")
@@ -3009,6 +3015,17 @@ async def candle_frame(session, broker, pair):
         frame = frame.set_axis(frame.index - pd.Timedelta(minutes=1))
     now = datetime.utcnow() + timedelta(hours=6 if broker == "pocket_option" else signals.FEED_UTC)
     return frame, pd.Timestamp(now).floor("min")
+
+
+def timed_pressure(frame, minute) -> str | None:
+    """Pressure for Advance/Deep Scan. They run seconds after a candle opens, when the running candle is
+    often missing or still flat, so fall back to the candle that has just closed."""
+    for stamp in (minute, minute - pd.Timedelta(minutes=1)):
+        if stamp in frame.index:
+            side = candle_pressure(frame.loc[[stamp]].iloc[-1])
+            if side != "NEUTRAL":
+                return side
+    return None
 
 
 async def running_pressure(session, broker, pair):
@@ -3452,6 +3469,8 @@ async def timed_live_scan(context, sid, meta):
                 continue
             side, votes = (deep_scan.evaluate(frame) if deep else
                            advance_scan.evaluate(frame, meta.get("confirmations", 3)))
+            if side and meta.get("pressure", False) and timed_pressure(frame, minute) != side:
+                continue
         except Exception as exc:
             log.debug("Timed scan skipped %s: %r", market["symbol"], exc)
             continue
