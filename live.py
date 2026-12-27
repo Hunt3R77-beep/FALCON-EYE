@@ -13,6 +13,9 @@ LIVE_DB = storage.file_path("LIVE_DB", "live_db.json")
 LEAD_SECONDS = int(os.getenv("LIVE_LEAD_SECONDS", "60"))   # post this long BEFORE the entry candle opens
 LATE_GRACE = int(os.getenv("LIVE_LATE_GRACE", "15"))       # missed post time: still send if entry is >= this far away
 KEEP_DAYS = 7
+BREAK_AFTER_LOSSES = int(os.getenv("LIVE_BREAK_AFTER_LOSSES", "2"))   # back-to-back losses that start a break
+BREAK_MINUTES = int(os.getenv("LIVE_BREAK_MINUTES", "15"))
+PAIR_LOCK_MINUTES = int(os.getenv("LIVE_PAIR_LOCK_MINUTES", "30"))    # a losing pair is skipped this long
 RESULT_RETRIES = int(os.getenv("LIVE_RESULT_RETRIES", "8"))          # re-checks while the feed catches up
 RESULT_RETRY_SECONDS = int(os.getenv("LIVE_RESULT_RETRY_SECONDS", "15"))
 SESSION_START_STICKER = os.getenv("LIVE_SESSION_START_STICKER", "").strip()
@@ -93,13 +96,58 @@ def update_session_meta(sid: int, **fields) -> None:
         _save(db)
 
 
+def break_until(meta: dict, now: datetime | None = None) -> datetime | None:
+    """End time of the running break, or None when scanning is allowed."""
+    until = meta.get("break_until")
+    if not until:
+        return None
+    until = datetime.fromisoformat(until)
+    return until if (now or signals.now_feed()) < until else None
+
+
+def locked_pairs(meta: dict, now: datetime | None = None) -> set:
+    """Pairs still locked after a loss. Expired locks simply stop counting."""
+    now = now or signals.now_feed()
+    return {pair for pair, until in (meta.get("pair_locks") or {}).items()
+            if now < datetime.fromisoformat(until)}
+
+
+def register_result(sid: int, idx: int, code: str, now: datetime | None = None) -> None:
+    """Apply the loss rules to an auto session: lock the losing pair, break after back-to-back losses."""
+    db = _load()
+    sess = db.get(str(sid))
+    if not sess or not (sess.get("meta") or {}).get("auto_session"):
+        return
+    meta, it = sess["meta"], sess["items"][idx]
+    if code in ("WIN", "WIN1", "DOJI", "TIE", "LOSS_TIE"):
+        meta["loss_streak"] = 0
+    elif code == "LOSS" and not is_ignored(it):          # ignored signals and NO DATA change nothing
+        now = now or signals.now_feed()
+        meta.setdefault("pair_locks", {})[it["pair"]] = (now + timedelta(minutes=PAIR_LOCK_MINUTES)).isoformat()
+        meta["loss_streak"] = meta.get("loss_streak", 0) + 1
+        on_break = meta["loss_streak"] >= BREAK_AFTER_LOSSES
+        if on_break:
+            meta["break_until"] = (now + timedelta(minutes=BREAK_MINUTES)).isoformat()
+            meta["loss_streak"] = 0                      # count afresh after the break
+        for queued in sess["items"]:                     # drop anything waiting that is now blocked
+            if queued["status"] == "pending" and (on_break or queued["pair"] == it["pair"]):
+                queued["status"] = "cancelled"
+    _save(db)
+
+
 def append_signals(sid: int, sigs: list) -> list[int]:
     db = _load()
     sess = db.get(str(sid))
     if not sess or sess.get("report_sent") or (sess.get("meta") or {}).get("stopped"):
         return []
+    meta = sess.get("meta") or {}
+    if break_until(meta):
+        return []
+    locked = locked_pairs(meta)
     items, indexes = sess["items"], []
     for s in sigs:
+        if s.pair in locked:
+            continue
         if any(i["entry"] == s.entry and i["pair"] == s.pair for i in items):
             continue
         indexes.append(len(items))

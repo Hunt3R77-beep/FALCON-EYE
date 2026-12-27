@@ -1567,6 +1567,7 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                                            ("entry_price", "result_open", "price_open", "price_close")})
         live._save(db)
     live.set_result(sid, idx, code)
+    live.register_result(sid, idx, code)             # pair lock / loss break
     sess = live.get(sid)
     mm_lines = await sync_live_pnl(sid, context.application.bot_data["session"])
     try:
@@ -2953,6 +2954,12 @@ def auto_heat_symbols(heat, symbols):
 
 
 async def get_live_scan_pairs(session, markets, meta):
+    """Pairs to scan now, leaving out the ones locked after a loss."""
+    locked = live.locked_pairs(meta)
+    return [item for item in await _live_scan_candidates(session, markets, meta) if item["symbol"] not in locked]
+
+
+async def _live_scan_candidates(session, markets, meta):
     if meta.get("pair_mode") != "heat_auto":
         return live_scan_pairs(markets, meta)
     pairs = live_market_pairs(markets, meta)
@@ -3162,6 +3169,12 @@ async def _auto_live_scan(context, sid) -> None:
     if has_queued_signal(sess) or awaiting_result(sess):
         return                                   # one signal at a time: wait for its result
     meta = sess["meta"]
+    until = live.break_until(meta)
+    if until:                                    # this job keeps running, so scanning resumes by itself
+        await live_scan_progress(context.bot, sid, 100,
+                                 f"☕ Break after {live.BREAK_AFTER_LOSSES} losses in a row. "
+                                 f"Scanning resumes at {signals.feed_to_display(until):%H:%M}.")
+        return
     broker = meta["broker"]
     if meta.get("scan_mode") == "autoheat":
         await best_heat_live_scan(context, sid, meta)
