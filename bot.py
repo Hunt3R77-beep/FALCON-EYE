@@ -4,6 +4,7 @@ Informational alerts only. Not financial advice. Test on a demo account.
 """
 
 import asyncio
+import threading
 import math
 import html
 import json
@@ -554,6 +555,7 @@ def admin_markup() -> InlineKeyboardMarkup:
         [btn("🔒 Toggle VIP-only", "adm:vip", "primary"), btn("📈 Backtest", "adm:bt", "primary")],
         [btn("🔥 Pair Heat Backtests", "adm:heat", "primary")],
         [btn("💾 Download Data", "adm:backup:data", "success"), btn("🕯 Download Candles", "adm:backup:candles", "primary")],
+        [btn("♻️ Restart Bot", "adm:restart", "danger")],
         [btn("Back to Home", "home", "danger")],
     ])
 
@@ -2529,6 +2531,8 @@ def pressure_on(meta) -> bool:
 def pressure_label(meta) -> str:
     if meta.get("scan_mode") == "autoheat":
         return "Pressure: automatic"
+    if meta.get("scan_mode") in ("advance", "deep"):
+        return "Indicator scan"
     return f"Pressure {'ON' if pressure_on(meta) else 'OFF'}"
 
 
@@ -2784,16 +2788,12 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         await show_live_strategies(q)
     elif action == "deep" and "min_payout" in state:
         state.pop("pair_mode", None)
-        state.update(scan_mode="deep")
-        state.pop("pressure", None)
+        state.update(scan_mode="deep", pressure=False)
         state.pop("pro_window", None)
         state.pop("confirmations", None)
         state.pop("partial_minutes", None)
-        await show(q, "🔎 Deep Scan · Select pressure mode\n"
-                   "ON requires running-candle pressure to confirm the direction.\n"
-                   "OFF uses the scan direction alone.",
-                   InlineKeyboardMarkup([
-            [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
+        await show(q, "🔎 Deep Scan · Select partial report interval", InlineKeyboardMarkup([
+            [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
             [btn("Back", "lsess:auto", "danger")]]))
     elif action == "advance" and "min_payout" in state:
         state.pop("pair_mode", None)
@@ -2808,12 +2808,9 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             [btn("Back", "lsess:auto", "danger")]]))
     elif action == "confirm" and state.get("scan_mode") == "advance":
         state["confirmations"] = int(parts[2])
-        state.pop("pressure", None)
-        await show(q, "Advance Scan · Select pressure mode\n"
-                   "ON requires running-candle pressure to confirm the direction.\n"
-                   "OFF uses the scan direction alone.",
-                   InlineKeyboardMarkup([
-            [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
+        state["pressure"] = False
+        await show(q, "🔬 Advance Scan · Select partial report interval", InlineKeyboardMarkup([
+            [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
             [btn("Back", "lsess:advance", "danger")]]))
     elif action == "pro" and "min_payout" in state:
         state.pop("pair_mode", None)
@@ -2838,7 +2835,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
             [btn("Back", "lsess:pro" if action == "win" else "lsess:auto", "danger")]]))
     elif action == "pr" and "scan_mode" in state:
-        state["pressure"] = parts[2] == "on"
+        state["pressure"] = parts[2] == "on" and state["scan_mode"] not in ("advance", "deep")
         back = ("lsess:deep" if state["scan_mode"] == "deep" else
                 f"lsess:confirm:{state['confirmations']}" if state["scan_mode"] == "advance" and
                 state.get("confirmations") in (3, 4, 5) else "lsess:auto")
@@ -3063,6 +3060,9 @@ def next_entry_minute(now):
     return floor if floor == soonest else floor + timedelta(minutes=1)
 
 
+SCAN_TIMEOUT_SECONDS = int(os.getenv("LIVE_SCAN_TIMEOUT_SECONDS", "300"))
+
+
 async def auto_live_session_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if accounts.maintenance_mode():
         return
@@ -3071,7 +3071,11 @@ async def auto_live_session_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if lock.locked():
         return
     async with lock:
-        await _auto_live_scan(context, sid)
+        try:
+            await asyncio.wait_for(_auto_live_scan(context, sid), SCAN_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            log.warning("Stuck scan for session %s cancelled after %ss", sid, SCAN_TIMEOUT_SECONDS,
+                        exc_info=True)
 
 
 def awaiting_result(sess) -> list[dict]:
@@ -3448,12 +3452,6 @@ async def timed_live_scan(context, sid, meta):
                 continue
             side, votes = (deep_scan.evaluate(frame) if deep else
                            advance_scan.evaluate(frame, meta.get("confirmations", 3)))
-            if side and meta.get("pressure", False):
-                if minute not in frame.index:
-                    continue
-                pressure = candle_pressure(frame.loc[[minute]].iloc[-1])
-                if pressure != side:
-                    continue
         except Exception as exc:
             log.debug("Timed scan skipped %s: %r", market["symbol"], exc)
             continue
@@ -3721,6 +3719,16 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show(q, pnl.home_text(user.id), PNL_MARKUP)
     elif data == "adm":
         await show(q, admin_text(), admin_markup())
+    elif data == "adm:restart":
+        await show(q, "♻️ Restart the bot?\nIt goes offline for a short time. Live sessions resume after it starts.",
+                   InlineKeyboardMarkup([[btn("Yes, restart", "adm:restartok", "danger"), btn("Cancel", "adm", "primary")]]))
+    elif data == "adm:restartok":
+        if time.monotonic() - BOOTED_AT < 30:          # a repeated tap must not cause a restart loop
+            await show(q, "The bot has only just started. Try again in a moment.", ADMIN_BACK)
+            return
+        log.warning("Restart requested by admin %s", user.id)
+        await show(q, "♻️ Restarting now. Press /start in about a minute.")
+        restart_bot(context.application)
     elif data in ("adm:maintenance_on", "adm:maintenance_off"):
         enabled = data == "adm:maintenance_on"
         accounts.set_maintenance_mode(enabled)
@@ -4502,6 +4510,18 @@ async def _update_candle_history(context) -> None:
                          update_broker("pocket_option", backtest.PO_DATA_DIR))
 
 
+BOOTED_AT = time.monotonic()
+
+
+def restart_bot(app: Application) -> None:
+    """Stop with an error code so Railway's restart policy starts a fresh process."""
+    app.bot_data["restart"] = True
+    force = threading.Timer(15, os._exit, args=(1,))   # in case a stuck task blocks the clean stop
+    force.daemon = True
+    force.start()
+    app.stop_running()
+
+
 async def post_shutdown(app: Application) -> None:
     await app.bot_data["session"].close()
 
@@ -4538,6 +4558,8 @@ def main() -> None:
                                 name="auto-live-partial", job_kwargs={"max_instances": 1, "coalesce": True})
     log.info("Bot started")
     app.run_polling()
+    if app.bot_data.get("restart"):
+        os._exit(1)
 
 
 if __name__ == "__main__":
