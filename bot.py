@@ -4,6 +4,7 @@ Informational alerts only. Not financial advice. Test on a demo account.
 """
 
 import asyncio
+import math
 import html
 import json
 import logging
@@ -3161,6 +3162,55 @@ async def pressure_watch_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     await apply_pressure(context, sid, idx)
 
 
+BREAK_TIMER_SECONDS = 10    # how often the channel countdown is edited (faster risks Telegram limits)
+
+
+def break_timer_text(until, now) -> str:
+    left = max(0, math.ceil((until - now).total_seconds()))
+    total = max(1, live.BREAK_MINUTES * 60)
+    done = max(0, min(10, int(10 * (total - left) / total)))
+    return (f"☕ BREAK TIME\n{'🟩' * done}{'⬜' * (10 - done)}\n"
+            f"⏳ Time left: {left // 60:02d}:{left % 60:02d}\n"
+            f"Scanning resumes at {signals.feed_to_display(until):%H:%M} ({signals.tz_label()})")
+
+
+async def break_timer_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Post one countdown message in the channel and keep editing it until the break ends."""
+    sid = context.job.data["sid"]
+    sess = live.get(sid)
+    meta = (sess or {}).get("meta") or {}
+    if not meta.get("break_until"):
+        context.job.schedule_removal()
+        return
+    until = live.break_until(meta)
+    message_id = meta.get("break_message")
+    if meta.get("stopped"):
+        text = "⏹ Break ended. Live session stopped."
+    elif until:
+        text = break_timer_text(until, signals.now_feed())
+    else:
+        text = "✅ Break over. Scanning again."
+    try:
+        if message_id:
+            await context.bot.edit_message_text(chat_id=sess["channel_id"], message_id=message_id, text=text)
+        elif until and not meta.get("stopped"):
+            sent = await context.bot.send_message(sess["channel_id"], text)
+            live.update_session_meta(sid, break_message=sent.message_id)
+    except Exception:
+        log.warning("Break timer update failed for session %s", sid, exc_info=True)
+    if meta.get("stopped") or not until:
+        live.update_session_meta(sid, break_until=None, break_message=None)
+        context.job.schedule_removal()
+
+
+def start_break_timer(app, sid) -> None:
+    name = f"breaktimer:{sid}"
+    if not app.job_queue.get_jobs_by_name(name):
+        app.job_queue.run_repeating(break_timer_job, interval=BREAK_TIMER_SECONDS, first=1,
+                                    data={"sid": sid}, name=name,
+                                    job_kwargs={"max_instances": 1, "coalesce": True})
+
+
 async def _auto_live_scan(context, sid) -> None:
     sess = live.get(sid)
     if not sess or sess.get("meta", {}).get("stopped"):
@@ -3169,6 +3219,8 @@ async def _auto_live_scan(context, sid) -> None:
     if has_queued_signal(sess) or awaiting_result(sess):
         return                                   # one signal at a time: wait for its result
     meta = sess["meta"]
+    if meta.get("break_until"):                  # also finishes the countdown after a restart
+        start_break_timer(context.application, sid)
     until = live.break_until(meta)
     if until:                                    # this job keeps running, so scanning resumes by itself
         await live_scan_progress(context.bot, sid, 100,
@@ -3387,7 +3439,8 @@ async def timed_live_scan(context, sid, meta):
             live.update_item(sid, idx, **({"deep_scan": True} if deep else {"advance_scan": True}),
                              post_at=signals.now_feed().isoformat(), indicator_votes=votes)
             schedule_live(context.application, sid, idx)
-            await finish_timed_progress(context.bot, sid, f"{scan_name(meta)} signal queued. Waiting for its result.")
+            await finish_timed_progress(context.bot, sid, f"Next signal queued for {signals.feed_to_display(entry):%H:%M}. "
+                                        f"{scan_name(meta)} is waiting for its result.")
             return
 
 
