@@ -2579,10 +2579,18 @@ async def mm_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     where = parts[-1]
     if parts[1] == "set":
         pnl.set_system(user.id, parts[2])
+    elif parts[1] == "masa":
+        pnl.adjust_masaniello(user.id, parts[2], 1 if parts[3] == "up" else -1)
     await q.answer()
     chosen = pnl.current_system(pnl.account(user.id))
     rows = [[btn(("✅ " if key == chosen else "") + name, f"mm:set:{key}:{where}",
                  "success" if key == chosen else "primary")] for key, name in pnl.SYSTEMS.items()]
+    if chosen == "masaniello":
+        n, k, bank = pnl.masa_settings(pnl.account(user.id))
+        for field, label in (("trades", f"Trades: {n}"), ("wins", f"Target wins: {k}"),
+                             ("bank", f"Balance used: {bank * 100:.0f}%")):
+            rows.append([btn("➖", f"mm:masa:{field}:down:{where}", "danger"), btn(label, "noop", "primary"),
+                         btn("➕", f"mm:masa:{field}:up:{where}", "success")])
     if where == "confirm":                       # back to the screen with the Start button
         mode = live_session_setup.get(q.message.chat_id, {}).get("message_mode")
         back = f"lsess:msg:{mode}" if mode else "lsess:start"
@@ -2590,7 +2598,7 @@ async def mm_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         back = "lsess:auto" if where == "live" else "future"
     rows.append([btn("Back", back, "danger")])
     await show(q, "💰 MONEY MANAGEMENT\n"
-                  f"Selected: {pnl.SYSTEMS[chosen]}\n\n"
+                  f"Selected: {pnl.system_label(pnl.account(user.id))}\n\n"
                   "Applies to your whole demo balance (live sessions and future lists), "
                   "for trades from now on.", InlineKeyboardMarkup(rows))
 
@@ -2908,7 +2916,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
                    f"{pressure_label(state)}{window_label(state)}\n"
                    f"Partial report every {state['partial_minutes']} minutes.\n"
                    f"Signals and results: {mode_label}\n"
-                   f"Money management: {pnl.SYSTEMS[pnl.current_system(pnl.account(user.id))]}",
+                   f"Money management: {pnl.system_label(pnl.account(user.id))}",
                    InlineKeyboardMarkup([[btn("💰 Money Management", "mm:menu:confirm", "primary")],
                                          [btn("Start Live Session", "lsess:go", "success")],
                                          [btn("Back", f"lsess:report:{state['partial_minutes']}", "danger")]]))
@@ -4614,7 +4622,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(button, pattern=r"^strategyday:(live|future):\d+$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^adm:heat:(quotex|pocket_option):\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(
-        mm_button, pattern=r"^mm:(menu|set:(falcon|martingale|fibonacci|dalembert|kelly|masaniello)):(live|future|confirm)$"))
+        mm_button, pattern=r"^mm:(menu|set:(falcon|martingale|fibonacci|dalembert|kelly|masaniello)|masa:(trades|wins|bank):(up|down)):(live|future|confirm)$"))
     app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|auto|bestheat|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|6)|report:(15|30|60)|msg:(chart|text)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))

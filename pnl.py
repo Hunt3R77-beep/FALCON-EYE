@@ -127,24 +127,67 @@ MASA_WINS = int(os.getenv("PNL_MASANIELLO_WINS", "6"))             # wins needed
 MASA_BANK = float(os.getenv("PNL_MASANIELLO_BANK", "0.20"))        # share of the balance put into a cycle
 
 
-def system_at(a: dict, when: str) -> str:
-    """The system chosen at that moment, so switching never rewrites earlier trades."""
-    name = "falcon"
-    for since, chosen in a.get("systems") or []:
-        if since <= when:
-            name = chosen
-    return name
+def _setup(entry) -> tuple:
+    """(system, Masaniello settings) of one history entry [since, system, settings?]."""
+    name = entry[1]
+    if name != "masaniello":
+        return name, None
+    return name, tuple(entry[2]) if len(entry) > 2 else (MASA_TRADES, MASA_WINS, MASA_BANK)
+
+
+def system_at(a: dict, when: str) -> tuple:
+    """The setup chosen at that moment, so switching never rewrites earlier trades."""
+    setup = ("falcon", None)
+    for entry in a.get("systems") or []:
+        if entry[0] <= when:
+            setup = _setup(entry)
+    return setup
+
+
+def current_setup(a: dict) -> tuple:
+    return _setup(a["systems"][-1]) if a.get("systems") else ("falcon", None)
 
 
 def current_system(a: dict) -> str:
-    return (a.get("systems") or [[None, "falcon"]])[-1][1]
+    return current_setup(a)[0]
+
+
+def masa_settings(a: dict) -> tuple[int, int, float]:
+    return tuple(a.get("masa") or (MASA_TRADES, MASA_WINS, MASA_BANK))
+
+
+def system_label(a: dict) -> str:
+    name = current_system(a)
+    if name != "masaniello":
+        return SYSTEMS[name]
+    n, k, bank = masa_settings(a)
+    return f"Masaniello · {n} trades · {k} wins · {bank * 100:.0f}% of balance"
 
 
 def set_system(uid: int, name: str) -> None:
     a = account(uid)
     if name in SYSTEMS and name != current_system(a):
-        a.setdefault("systems", []).append([signals.now_feed().isoformat(), name])
+        a.setdefault("systems", []).append([signals.now_feed().isoformat(), name, list(masa_settings(a))])
         _put(uid, a)
+
+
+def adjust_masaniello(uid: int, field: str, step: int) -> None:
+    """One tap on - or +. Trades 2-30, wins 1 to trades-1, balance share 5-100% in steps of 5."""
+    a = account(uid)
+    n, k, bank = masa_settings(a)
+    if field == "trades":
+        n = min(30, max(2, n + step))
+    elif field == "wins":
+        k += step
+    elif field == "bank":
+        bank = min(100, max(5, round(bank * 100) + 5 * step)) / 100
+    new = [n, min(n - 1, max(1, k)), bank]
+    if new == list(masa_settings(a)):
+        return
+    a["masa"] = new
+    if current_system(a) == "masaniello":            # applies from now on, with a new cycle
+        a.setdefault("systems", []).append([signals.now_feed().isoformat(), "masaniello", new])
+    _put(uid, a)
 
 
 @lru_cache(maxsize=None)
@@ -176,7 +219,8 @@ def stake_for(system: str, st: dict, base: float, mult: float, p: float, bal: fl
         x = bal * max(0.0, KELLY_WIN_RATE - (1 - KELLY_WIN_RATE) / p) * KELLY_FRACTION
     else:                                                          # masaniello
         if "bank" not in st:
-            st.update(bank=max(min(base, bal), bal * MASA_BANK), n=MASA_TRADES, k=MASA_WINS)
+            trades, wins, share = st.get("cfg") or (MASA_TRADES, MASA_WINS, MASA_BANK)
+            st.update(bank=max(min(base, bal), bal * share), n=trades, k=wins)
         n, k, odds = st["n"], st["k"], round(1 + p, 4)
         x = st["bank"] * (1.0 if k >= n else 1 - _masa(n, k, odds) / _masa(n - 1, k, odds))
     return max(0.0, round(min(x, bal), 2))
@@ -198,7 +242,8 @@ def settle(system: str, st: dict, won: bool, stake: float, p: float) -> None:
         st["n"] -= 1
         st["k"] -= int(won)
         if st["k"] <= 0 or st["k"] > st["n"] or st["bank"] < 0.01:  # cycle won or failed: start again
-            st.clear()
+            for key in ("bank", "n", "k"):
+                st.pop(key, None)
 
 
 # ------------------------------------------------------------------ engine
@@ -257,7 +302,7 @@ def replay(a: dict, payout: float | None = None) -> dict:
     peak, max_dd, max_stake, recoveries = bal, 0.0, 0.0, 0
     rows, tot = [], {"trades": 0, "wins": 0, "losses": 0, "ties": 0}
     blocked = busted = False
-    system, st = "falcon", {}
+    system, st, setup = "falcon", {}, ("falcon", None)
     high, resets, topup, just_reset = bal, 0, 0.0, False
     now = signals.now_feed()
 
@@ -300,8 +345,8 @@ def replay(a: dict, payout: float | None = None) -> dict:
         p = s["payout"] / 100.0
         last_p = p
         chosen = system_at(a, s["entry"])
-        if chosen != system:                    # a new system starts its progression fresh
-            system, st, rec = chosen, {}, 0.0
+        if chosen != setup:                     # a new system or setting starts fresh
+            setup, system, st, rec = chosen, chosen[0], {"cfg": chosen[1]}, 0.0
         in_rec = rec > EPS
         if not row["trades"]:
             row["start_balance"], row["start_rec"] = bal, rec
@@ -350,13 +395,14 @@ def replay(a: dict, payout: float | None = None) -> dict:
         row["pnl"] = round(row["pnl"] + net, 2)
         if bal < base - EPS:                    # can't place another stake: refill the demo account
             topup = round(topup + a["start"] - bal, 2)
-            bal, high, rec, st = a["start"], a["start"], 0.0, {}
+            bal, high, rec, st = a["start"], a["start"], 0.0, {"cfg": setup[1]}
             resets, just_reset = resets + 1, True
 
     if payout:
         last_p = payout / 100.0
-    if current_system(a) != system:
-        system, st, rec = current_system(a), {}, 0.0
+    if current_setup(a) != setup:
+        setup = current_setup(a)
+        system, st, rec = setup[0], {"cfg": setup[1]}, 0.0
     if system == "falcon":
         nxt1, nxt2 = plan(rec, base, mult, last_p, bal)
     else:
