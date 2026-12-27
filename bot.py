@@ -36,6 +36,7 @@ import deep_scan  # noqa: E402
 import live  # noqa: E402
 import monitor  # noqa: E402
 import pair_heatmap  # noqa: E402
+import report_parts  # noqa: E402
 import pnl  # noqa: E402
 import signals  # noqa: E402
 import storage  # noqa: E402
@@ -1623,29 +1624,34 @@ async def finish_check(tg_bot, sid: int) -> None:
     if not sess or sess.get("report_sent", True) or not live.session_complete(sid):
         return
     live.set_report_sent(sid)                        # first, so two jobs finishing together can't double-post
-    t = live.tally(sess)
-    report = (report_user_line(sess["user_id"]) + "\n\n" + live.format_report(sess)) if t["total"] else None
-    report_posted = not report
-    if report:
+    meta = sess.get("meta") or {}
+    if (not meta.get("auto_session") and meta.get("progress_chat") == sess["user_id"]
+            and meta.get("progress_message")):
         try:
-            await tg_bot.send_message(sess["channel_id"], report)
+            await tg_bot.edit_message_text(chat_id=meta["progress_chat"], message_id=meta["progress_message"],
+                                           text="✅ Live session completed.", reply_markup=BACK_HOME)
+        except Exception:
+            log.debug("Could not unlock completed session menu", exc_info=True)
+    t = live.tally(sess)
+    parts = report_parts.split(live.format_report(sess), "❐ M1 ") if t["total"] else []
+    report_posted = not parts
+    if parts:
+        try:
+            for part in parts:
+                await tg_bot.send_message(sess["channel_id"], report_user_line(sess["user_id"]) + "\n\n" + part)
             report_posted = True
-        except Exception as e:
+        except Exception:
             log.exception("session report post failed")
-            report = f"⚠️ Couldn't post the session report to the channel ({e}). Here it is:\n\n" + report
-        else:
-            report = None
     if report_posted and live.SESSION_CLOSE_STICKER:
         try:
             await tg_bot.send_sticker(sess["channel_id"], live.SESSION_CLOSE_STICKER)
         except Exception:
             log.exception("live session close sticker failed for session %s", sid)
     if t["total"] and AUTO_RESULTS_GROUP_ID is not None and AUTO_RESULTS_GROUP_ID != sess["channel_id"]:
-        group_report = ("🏁 FINAL LIVE SESSION REPORT\n" + report_user_line(sess["user_id"]) +
-                        "\n\n" + live.format_report(sess))
         try:
-            for start in range(0, len(group_report), 4000):   # Telegram message size limit
-                await tg_bot.send_message(AUTO_RESULTS_GROUP_ID, group_report[start:start + 4000])
+            for part in parts:
+                await tg_bot.send_message(AUTO_RESULTS_GROUP_ID, "🏁 FINAL LIVE SESSION REPORT\n" +
+                                          report_user_line(sess["user_id"]) + "\n\n" + part)
         except Exception:
             log.exception("Final live report to the group failed for session %s", sid)
     settled = t["wins"] + t["losses"]
@@ -1653,7 +1659,10 @@ async def finish_check(tg_bot, sid: int) -> None:
             + (f" · win rate {t['wins'] / settled * 100:.1f}%" if settled else "")
             + (f" · {t['skipped']} skipped" if t["skipped"] else ""))
     try:
-        await tg_bot.send_message(sess["user_id"], note if not report else note + "\n\n" + report)
+        await tg_bot.send_message(sess["user_id"], note)
+        if not report_posted:
+            for part in parts:
+                await tg_bot.send_message(sess["user_id"], part)
     except Exception:
         pass
 
@@ -2284,8 +2293,9 @@ async def maybe_send_future_session_report(bot, chat_id: int, meta: dict | None,
         return False
     try:
         owner_id = meta.get("owner_id", chat_id)
-        await bot.send_message(channel_id, report_user_line(owner_id, meta.get("owner_name")) +
-                               "\n\n" + signals.format_session_report(meta, sigs))
+        parts = report_parts.split(signals.format_session_report(meta, sigs), "□ M1 ")
+        for part in parts:
+            await bot.send_message(channel_id, report_user_line(owner_id, meta.get("owner_name")) + "\n\n" + part)
         signals.mark_session_report_sent(chat_id, meta["list_uid"])
         meta["session_report_sent"] = True
         return True
@@ -2699,6 +2709,13 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
     state = live_session_setup.setdefault(chat_id, {})
     if action == "start":
         state.clear()
+        running = [s for s in live.active_sessions(user.id) if (s.get("meta") or {}).get("auto_session")]
+        if running and chat_id == user.id:
+            sid = running[0]["id"]
+            await show(q, f"📡 Your Live Session #{sid} is running.", InlineKeyboardMarkup([
+                [btn("⏹ Stop Live", f"livestop:{sid}", "danger")],
+                [btn("🔒 Back", "lsess:locked", "primary")]]))
+            return
         await show(q, "📡 LIVE SESSION · Select broker", InlineKeyboardMarkup([
             [btn("Quotex", "lsess:broker:quotex", "primary"), btn("Pocket Option", "lsess:broker:pocket_option", "success")],
             [btn("Back to Home", "home", "danger")]]))
@@ -2838,6 +2855,10 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
                                          [btn("Back", f"lsess:report:{state['partial_minutes']}", "danger")]]))
     elif action == "go" and "partial_minutes" in state and state.get("message_mode") in ("chart", "text") and (
             state.get("scan_mode") != "advance" or state.get("confirmations") in (3, 4, 5)):
+        if chat_id != user.id:
+            await q.answer("Start Live Session in your private bot chat to access the owner-only stop control.",
+                           show_alert=True)
+            return
         if any((s.get("meta") or {}).get("auto_session") for s in live.active_sessions(user.id)):
             await q.answer("An automatic live session is already running.", show_alert=True)
             return
@@ -2859,7 +2880,9 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         state.clear()
         await show(q, f"📡 Live Session #{sid} connected\n\n🔎 Scanner starting…\n░░░░░░░░░░ 0%",
                    InlineKeyboardMarkup([[btn("⏹ Stop Live", f"livestop:{sid}", "danger")],
-                                         [btn("Back to Home", "home", "primary")]]))
+                                         [btn("🔒 Back to Home", "lsess:locked", "primary")]]))
+    elif action == "locked":
+        await q.answer("Stop the live session to unlock Back.", show_alert=True)
     else:
         await q.answer("Please restart Live Session setup.", show_alert=True)
 
@@ -2869,7 +2892,7 @@ async def live_scan_progress(bot, sid, percent, detail):
     if not sess:
         return
     meta = sess.get("meta") or {}
-    if not meta.get("progress_message"):
+    if meta.get("stopped") or not meta.get("progress_message") or meta.get("progress_chat") != sess["user_id"]:
         return
     percent = max(0, min(100, percent))
     filled = percent // 10
@@ -2879,7 +2902,7 @@ async def live_scan_progress(bot, sid, percent, detail):
         await bot.edit_message_text(chat_id=meta["progress_chat"], message_id=meta["progress_message"],
             text=text, reply_markup=InlineKeyboardMarkup([
                 [btn("⏹ Stop Live", f"livestop:{sid}", "danger")],
-                [btn("Back to Home", "home", "primary")]]))
+                [btn("🔒 Back to Home", "lsess:locked", "primary")]]))
     except BadRequest as exc:
         if "not modified" not in str(exc).lower():
             log.debug("Live scanner progress edit failed for %s: %s", sid, exc)
@@ -3492,6 +3515,9 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if user is None:
         await q.answer("Please open this menu from your personal bot chat.", show_alert=True)
         return
+    if (data in ("live", "livego") or data.startswith("livestop:")) and chat_id != user.id:
+        await q.answer("Use your private bot chat to control your Live Session.", show_alert=True)
+        return
     accounts.touch(user.id, user.full_name or "", user.username)
 
     if (data == "adm" or data.startswith("adm:")) and user.id not in accounts.ADMIN_IDS:
@@ -3650,7 +3676,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await show(q, f"📡 A live session is already running ({n} signals pending).\n"
                           "Stop it before starting another.",
                        InlineKeyboardMarkup([[btn("⏹ Stop Live", f"livestop:{running[0]['id']}", "danger")],
-                                             [btn("Back", "home", "primary")]]))
+                                             [btn("🔒 Back", "lsess:locked", "primary")]]))
         else:
             live_wait.add(chat_id)
             await show(q, "📡 FUTURE LIVE SIGNAL\n" + LINE + f"\n📣 Channel: {acct.get('channel_title') or acct['channel_id']}\n\n"
@@ -3691,6 +3717,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 return
             session_meta = dict(pv["meta"])
             session_meta["message_mode"] = pv["message_mode"]
+            session_meta.update(progress_chat=chat_id, progress_message=q.message.message_id)
             source_list = matching_generated_list(user.id, ok)
             if source_list:
                 session_meta["pnl_source_list_uid"] = source_list["list_uid"]
@@ -3708,11 +3735,11 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                           f"First post at {first.strftime('%H:%M:%S')} {signals.tz_label()}.\n"
                           "Each signal's result and a final session report are posted automatically.",
                        InlineKeyboardMarkup([[btn("⏹ Stop Live", f"livestop:{sid}", "danger")],
-                                             [btn("Back to Home", "home", "primary")]]))
+                                             [btn("🔒 Back to Home", "lsess:locked", "primary")]]))
     elif data.startswith("livestop:"):
         sid = int(data.split(":")[1])
         sess = live.get(sid)
-        if not sess or (sess["user_id"] != user.id and user.id not in accounts.ADMIN_IDS):
+        if not sess or sess["user_id"] != user.id:
             await show(q, "Session not found.", BACK_HOME)
         else:
             if (sess.get("meta") or {}).get("auto_session"):
@@ -3726,6 +3753,14 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     job.schedule_removal()
             await show(q, f"⏹ Live stopped. {n} pending signals cancelled.\n"
                           "Results for signals already posted will still be sent, followed by the session report.", BACK_HOME)
+            meta = sess.get("meta") or {}
+            if (meta.get("progress_chat") == user.id and meta.get("progress_message") and
+                    meta["progress_message"] != q.message.message_id):
+                try:
+                    await context.bot.edit_message_text(chat_id=user.id, message_id=meta["progress_message"],
+                        text="⏹ Live session stopped.", reply_markup=BACK_HOME)
+                except Exception:
+                    log.debug("Could not unlock the original session menu", exc_info=True)
             await finish_check(context.bot, sid)
     elif data == "future":
         await show(q, GEN_HEADER + "👉 Step 1: Select Broker:", STEP1_MARKUP)
@@ -4392,7 +4427,7 @@ def main() -> None:
     app.add_handler(CommandHandler("checker", checker_cmd))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^strategyday:(live|future):\d+$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^adm:heat:(quotex|pocket_option):\d+:\d+$"))
-    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|auto|bestheat|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|6)|report:(15|30|60)|msg:(chart|text)|go)$"))
+    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|auto|bestheat|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|6)|report:(15|30|60)|msg:(chart|text)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s

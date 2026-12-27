@@ -298,7 +298,7 @@ def partial_pair_name(item: dict) -> str:
 
 
 def format_partial_report_parts(sess: dict) -> list[str]:
-    """Split posted signals into chronological parts of at most 20."""
+    """Split posted signals into chronological parts of at most 40."""
     posted = sorted((i for i in sess["items"] if i["status"] == "sent"),
                     key=lambda i: datetime.fromisoformat(i["entry"]))
     lines = []
@@ -338,11 +338,11 @@ def format_partial_report_parts(sess: dict) -> list[str]:
                    f"✅ Direct wins {t['direct']} · ✅¹ MTG 1 wins {t['mtg']}"]
     else:
         header.append(f"🎯 Win rate: {_rate(t['wins'], settled)}")
-    total = (len(lines) + 19) // 20
+    total = (len(lines) + 39) // 40
     parts = []
     for part in range(total):
         content = header + [signals.LINE] if part == 0 else []
-        content += [f"📊 PART {part + 1}/{total}", *lines[part * 20:(part + 1) * 20]]
+        content += [f"📊 PART {part + 1}/{total}", *lines[part * 40:(part + 1) * 40]]
         if part == total - 1:
             content += [signals.LINE,
                         f"🎯 Session accuracy: {_rate(t['wins'], settled)} ({t['wins']}W / {t['losses']}L)",
