@@ -23,6 +23,7 @@ import json
 import math
 import os
 from datetime import datetime
+from functools import lru_cache
 
 import signals
 import storage
@@ -116,6 +117,90 @@ def apply_setting(uid: int, kind: str, val: float | None) -> tuple[bool, str]:
     return True, ""
 
 
+# ------------------------------------------------------------------ money management systems
+SYSTEMS = {"falcon": "Falcon Recovery", "martingale": "Martingale", "fibonacci": "Fibonacci",
+           "dalembert": "D'Alembert", "kelly": "Kelly Criterion", "masaniello": "Masaniello"}
+KELLY_WIN_RATE = float(os.getenv("PNL_KELLY_WIN_RATE", "0.60"))    # assumed chance that one trade wins
+KELLY_FRACTION = float(os.getenv("PNL_KELLY_FRACTION", "0.5"))     # half Kelly
+MASA_TRADES = int(os.getenv("PNL_MASANIELLO_TRADES", "10"))        # trades per cycle
+MASA_WINS = int(os.getenv("PNL_MASANIELLO_WINS", "6"))             # wins needed per cycle
+MASA_BANK = float(os.getenv("PNL_MASANIELLO_BANK", "0.20"))        # share of the balance put into a cycle
+
+
+def system_at(a: dict, when: str) -> str:
+    """The system chosen at that moment, so switching never rewrites earlier trades."""
+    name = "falcon"
+    for since, chosen in a.get("systems") or []:
+        if since <= when:
+            name = chosen
+    return name
+
+
+def current_system(a: dict) -> str:
+    return (a.get("systems") or [[None, "falcon"]])[-1][1]
+
+
+def set_system(uid: int, name: str) -> None:
+    a = account(uid)
+    if name in SYSTEMS and name != current_system(a):
+        a.setdefault("systems", []).append([signals.now_feed().isoformat(), name])
+        _put(uid, a)
+
+
+@lru_cache(maxsize=None)
+def _masa(n: int, k: int, odds: float) -> float:
+    """Masaniello table: how many times the cycle bank grows if k of the last n trades win."""
+    if k <= 0:
+        return 1.0
+    if k > n:
+        return 0.0
+    if k == n:
+        return odds ** n
+    lose, win = _masa(n - 1, k, odds), _masa(n - 1, k - 1, odds)
+    return odds * lose * win / (lose + (odds - 1) * win)
+
+
+def stake_for(system: str, st: dict, base: float, mult: float, p: float, bal: float) -> float:
+    """Stake of the next single trade (the direct entry and the MTG entry each count as one trade)."""
+    step = st.get("step", 0)
+    if system == "martingale":
+        x = base * mult ** step
+    elif system == "fibonacci":
+        f1, f2 = 1, 1
+        for _ in range(step):
+            f1, f2 = f2, f1 + f2
+        x = base * f1
+    elif system == "dalembert":
+        x = base * (1 + step)
+    elif system == "kelly":
+        x = bal * max(0.0, KELLY_WIN_RATE - (1 - KELLY_WIN_RATE) / p) * KELLY_FRACTION
+    else:                                                          # masaniello
+        if "bank" not in st:
+            st.update(bank=max(min(base, bal), bal * MASA_BANK), n=MASA_TRADES, k=MASA_WINS)
+        n, k, odds = st["n"], st["k"], round(1 + p, 4)
+        x = st["bank"] * (1.0 if k >= n else 1 - _masa(n, k, odds) / _masa(n - 1, k, odds))
+    return max(0.0, round(min(x, bal), 2))
+
+
+def settle(system: str, st: dict, won: bool, stake: float, p: float) -> None:
+    """Move the progression on after one placed trade."""
+    if stake <= 0:
+        return
+    step = st.get("step", 0)
+    if system == "martingale":
+        st["step"] = 0 if won else step + 1
+    elif system == "fibonacci":
+        st["step"] = max(0, step - 2) if won else step + 1
+    elif system == "dalembert":
+        st["step"] = max(0, step - 1) if won else step + 1
+    elif system == "masaniello":
+        st["bank"] = round(st["bank"] + (stake * p if won else -stake), 2)
+        st["n"] -= 1
+        st["k"] -= int(won)
+        if st["k"] <= 0 or st["k"] > st["n"] or st["bank"] < 0.01:  # cycle won or failed: start again
+            st.clear()
+
+
 # ------------------------------------------------------------------ engine
 def ceil_cent(x: float) -> float:
     return math.ceil(x * 100 - 1e-7) / 100
@@ -172,6 +257,7 @@ def replay(a: dict) -> dict:
     peak, max_dd, max_stake, recoveries = bal, 0.0, 0.0, 0
     rows, tot = [], {"trades": 0, "wins": 0, "losses": 0, "ties": 0}
     blocked = busted = False
+    system, st = "falcon", {}
     now = signals.now_feed()
 
     def first_entry(lst):
@@ -212,10 +298,21 @@ def replay(a: dict) -> dict:
             continue
         p = s["payout"] / 100.0
         last_p = p
+        chosen = system_at(a, s["entry"])
+        if chosen != system:                    # a new system starts its progression fresh
+            system, st, rec = chosen, {}, 0.0
         in_rec = rec > EPS
         if not row["trades"]:
             row["start_balance"], row["start_rec"] = bal, rec
-        s1, s2_plan = plan(rec, base, mult, p, bal)
+        won_first = r in ("WIN", "TIE", "DOJI")
+        if system == "falcon":
+            s1, s2_plan = plan(rec, base, mult, p, bal)
+        else:
+            s1 = stake_for(system, st, base, mult, p, bal)
+            settle(system, st, won_first, s1, p)
+            s2_plan = 0.0 if won_first else stake_for(system, st, base, mult, p, round(bal - s1, 2))
+            if not won_first:
+                settle(system, st, r in ("WIN1", "LOSS_TIE"), s2_plan, p)
         s2 = 0.0
         if r == "WIN":
             net, out, icon = round(s1 * p, 2), "W", "✅"
@@ -230,7 +327,7 @@ def replay(a: dict) -> dict:
                 row["mtg"] += 1
             else:                               # lost both (or could not afford the MTG leg)
                 net, out, icon = round(-(s1 + s2), 2), "L", "❌"
-        new_rec = max(0.0, round(rec - net, 2))  # a loss adds to the recovery amount, a win pays it down
+        new_rec = max(0.0, round(rec - net, 2)) if system == "falcon" else 0.0  # a loss adds to the recovery amount, a win pays it down
         recovered = in_rec and new_rec <= EPS
         rec = 0.0 if new_rec <= EPS else new_rec
         bal = round(bal + net, 2)
@@ -249,8 +346,17 @@ def replay(a: dict) -> dict:
         row["end_balance"], row["end_rec"] = bal, rec
         row["pnl"] = round(row["pnl"] + net, 2)
 
-    nxt1, nxt2 = plan(rec, base, mult, last_p, bal)
-    return {"balance": bal, "recovery": rec, "start": a["start"], "pnl": round(bal - a["start"], 2), "rows": rows,
+    if current_system(a) != system:
+        system, st, rec = current_system(a), {}, 0.0
+    if system == "falcon":
+        nxt1, nxt2 = plan(rec, base, mult, last_p, bal)
+    else:
+        peek = dict(st)
+        nxt1 = stake_for(system, peek, base, mult, last_p, bal)
+        settle(system, peek, False, nxt1, last_p)
+        nxt2 = stake_for(system, peek, base, mult, last_p, round(bal - nxt1, 2))
+    return {"system": system,
+            "balance": bal, "recovery": rec, "start": a["start"], "pnl": round(bal - a["start"], 2), "rows": rows,
             "peak": peak, "max_dd": round(max_dd, 2), "max_stake": round(max_stake, 2), "recoveries": recoveries,
             "busted": busted or bal < base - EPS, "blocked": blocked, "next_stake": nxt1, "next_mtg": nxt2,
             "last_payout": round(last_p * 100, 1), **tot}
@@ -287,6 +393,8 @@ def _trade_line(tr: dict) -> str:
 def _status(a: dict, r: dict) -> str:
     if r["busted"]:
         return f"💀 BUSTED: balance is below one stake ({money(a['stake'])}). Reset to continue."
+    if r["system"] != "falcon":
+        return f"➡️ Next stake {money(r['next_stake'])} · MTG {money(r['next_mtg'])}"
     if r["recovery"] > EPS:
         return (f"🔁 RECOVERY: {money(r['recovery'])} to recover · next stake {money(r['next_stake'])}"
                 + (f" · MTG {money(r['next_mtg'])}" if r["next_mtg"] else ""))
@@ -298,6 +406,7 @@ def home_text(uid: int) -> str:
     r = replay(a)
     roi = r["pnl"] / a["start"] * 100
     lines = ["💰 FALCON MONEY MANAGEMENT (demo)", signals.LINE,
+             f"🧮 System: {SYSTEMS[r['system']]}",
              f"💵 Balance: {money(r['balance'])}   (start {money(a['start'])})",
              f"📈 Total PNL: {signed(r['pnl'])}  ({roi:+.1f}%)",
              _status(a, r), signals.LINE,
@@ -308,7 +417,7 @@ def home_text(uid: int) -> str:
              f" · Recoveries {r['recoveries']}"]
     if r["blocked"]:
         lines.append("⏳ Some results are still pending and not counted yet. Tap Refresh.")
-    lines += [signals.LINE, "Recovery sizing changes the stake, not the odds: it makes swings bigger in both directions."]
+    lines += [signals.LINE, "A staking system changes the stake size, not the odds: it cannot turn losing signals into profit."]
     return "\n".join(lines)
 
 
@@ -373,11 +482,16 @@ def next_trade_lines(uid: int) -> list[str]:
         return ["➡️ Next trade: balance is below one stake (reset the demo account in 💰 PNL → Settings)"]
     tail = " · updates when pending results settle" if r["blocked"] else ""
     s1, s2 = r["next_stake"], r["next_mtg"]
+    title = f"🧮 System: {SYSTEMS[r['system']]}"
+    if r["system"] != "falcon":
+        if s1 <= 0:
+            return [title, "➡️ Next trade: no stake (no edge at this payout)" + tail]
+        return [title, f"➡️ Next trade: {money(s1)}" + (f" · if it loses, MTG {money(s2)}" if s2 else "") + tail]
     if r["recovery"] <= EPS:
-        return [f"➡️ Next trade: {money(s1)}" + (f" · if it loses, MTG {money(s2)}" if s2 else "") + tail]
+        return [title, f"➡️ Next trade: {money(s1)}" + (f" · if it loses, MTG {money(s2)}" if s2 else "") + tail]
     rec, p = r["recovery"], r["last_payout"] / 100
     capped = s1 < ceil_cent(a["stake"] + rec / p) - 0.005
-    lines = [f"➡️ Next trade: {money(s1)} · recovers {money(rec)} + profit (at {p * 100:.0f}% payout)"
+    lines = [title, f"➡️ Next trade: {money(s1)} · recovers {money(rec)} + profit (at {p * 100:.0f}% payout)"
              + (" ⚠️ capped by balance" if capped else "") + tail]
     if s2:
         need = ceil_cent((rec + s1 + a["stake"] * p) / p)

@@ -354,6 +354,7 @@ STEP2_MARKUP = InlineKeyboardMarkup([
     [btn("Auto (All Pairs)", "fa", "success")],
     [btn("⭐ Recommended Pairs", "recommended", "success")],
     [btn("Manual Select Pairs", "fman", "primary")],
+    [btn("💰 Money Management", "mm:menu:future", "primary")],
     [btn("Back", "future", "danger")],
 ])
 PAGE = 12
@@ -2546,8 +2547,31 @@ async def show_live_pair_options(q, state):
     await show(q, f"📡 Live Session · {live_market_label(state)}\n{selection}\nSelect pair options",
                InlineKeyboardMarkup([
         [btn("🎯 Payout", "lsess:payout", "primary"), btn("🔥 Heatmap Auto", "lsess:heat:0", "primary")],
+        [btn("💰 Money Management", "mm:menu:live", "primary")],
         [btn("Auto · Continue", "lsess:auto", "success")],
         [btn("Back", f"lsess:broker:{state['broker']}", "danger")]]))
+
+
+async def mm_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Pick the money management system, from Live Session or Future Signals."""
+    q = update.callback_query
+    user = update.effective_user
+    if not user or q.message.chat_id != user.id or not accounts.has_access(user.id):
+        await q.answer("Use your private bot chat with an active subscription.", show_alert=True)
+        return
+    parts = q.data.split(":")
+    where = parts[-1]
+    if parts[1] == "set":
+        pnl.set_system(user.id, parts[2])
+    await q.answer()
+    chosen = pnl.current_system(pnl.account(user.id))
+    rows = [[btn(("✅ " if key == chosen else "") + name, f"mm:set:{key}:{where}",
+                 "success" if key == chosen else "primary")] for key, name in pnl.SYSTEMS.items()]
+    rows.append([btn("Back", "lsess:pairs" if where == "live" else "recback", "danger")])
+    await show(q, "💰 MONEY MANAGEMENT\n"
+                  f"Selected: {pnl.SYSTEMS[chosen]}\n\n"
+                  "Applies to your whole demo balance (live sessions and future lists), "
+                  "for trades from now on.", InlineKeyboardMarkup(rows))
 
 
 async def show_live_strategies(q):
@@ -4565,6 +4589,8 @@ def main() -> None:
     app.add_handler(CommandHandler("checker", checker_cmd))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^strategyday:(live|future):\d+$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^adm:heat:(quotex|pocket_option):\d+:\d+$"))
+    app.add_handler(CallbackQueryHandler(
+        mm_button, pattern=r"^mm:(menu|set:(falcon|martingale|fibonacci|dalembert|kelly|masaniello)):(live|future)$"))
     app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|auto|bestheat|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|6)|report:(15|30|60)|msg:(chart|text)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
