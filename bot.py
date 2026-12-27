@@ -1385,7 +1385,8 @@ def schedule_live(app, sid: int, idx: int) -> None:
     if not it or it["status"] != "pending":
         return
     app.job_queue.run_once(live_job, when=live.delay_for(it, signals.now_feed()),
-                           data={"sid": sid, "idx": idx}, name=f"live:{sid}:{idx}")
+                           data={"sid": sid, "idx": idx}, name=f"live:{sid}:{idx}",
+                           job_kwargs={"misfire_grace_time": None})   # run late rather than never
     if it.get("pressure_only"):
         app.job_queue.run_repeating(pressure_watch_job, interval=PRESSURE_SECONDS, first=1,
                                     data={"sid": sid, "idx": idx}, name=f"pressure:{sid}:{idx}")
@@ -1398,7 +1399,8 @@ def schedule_result(app, sid: int, idx: int, attempt: int = 0, delay: float | No
         return
     when = live.result_delay(it, signals.now_feed()) if delay is None else delay
     app.job_queue.run_once(result_job, when=when, data={"sid": sid, "idx": idx, "attempt": attempt},
-                           name=f"liveres:{sid}:{idx}:{attempt}")
+                           name=f"liveres:{sid}:{idx}:{attempt}",
+                           job_kwargs={"misfire_grace_time": None})
 
 
 class AdvanceNoticeExpired(Exception):
@@ -1570,7 +1572,11 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     live.set_result(sid, idx, code)
     live.register_result(sid, idx, code)             # pair lock / loss break
     sess = live.get(sid)
-    mm_lines = await sync_live_pnl(sid, context.application.bot_data["session"])
+    try:
+        mm_lines = await sync_live_pnl(sid, context.application.bot_data["session"])
+    except Exception:
+        log.exception("Falcon MM failed for session %s signal %s", sid, idx)
+        mm_lines = []
     try:
         result_sticker_key = {
             "WIN": "direct_win", "WIN1": "mtg_win", "TIE": "tie",
@@ -3211,11 +3217,38 @@ def start_break_timer(app, sid) -> None:
                                     job_kwargs={"max_instances": 1, "coalesce": True})
 
 
+STUCK_POST_SECONDS = 60       # pending this long after its entry: it will never post
+STUCK_RESULT_MINUTES = 6      # no result this long after entry and no check queued: check again
+GIVE_UP_RESULT_MINUTES = 15   # still nothing: record NO DATA so the session can move on
+
+
+def recover_stuck_signals(app, sid: int) -> None:
+    """One signal at a time means a single lost job would freeze the session, so repair leftovers."""
+    sess = live.get(sid)
+    if not sess:
+        return
+    now = signals.now_feed()
+    for idx, it in enumerate(sess["items"]):
+        age = (now - datetime.fromisoformat(it["entry"])).total_seconds()
+        if it["status"] == "pending" and age > STUCK_POST_SECONDS:
+            log.warning("Stuck signal %s/%s was never posted; marking missed", sid, idx)
+            live.set_status(sid, idx, "missed")
+        elif it["status"] == "sent" and not it.get("result") and age > STUCK_RESULT_MINUTES * 60:
+            if age > GIVE_UP_RESULT_MINUTES * 60:
+                log.warning("Stuck signal %s/%s has no result; recording NO DATA", sid, idx)
+                live.set_result(sid, idx, "NO DATA")
+            elif not any((job.name or "").startswith(f"liveres:{sid}:{idx}:") for job in app.job_queue.jobs()):
+                log.warning("Stuck signal %s/%s lost its result check; queuing it again", sid, idx)
+                schedule_result(app, sid, idx, delay=0)
+
+
 async def _auto_live_scan(context, sid) -> None:
     sess = live.get(sid)
     if not sess or sess.get("meta", {}).get("stopped"):
         context.job.schedule_removal()
         return
+    recover_stuck_signals(context.application, sid)
+    sess = live.get(sid)
     if has_queued_signal(sess) or awaiting_result(sess):
         return                                   # one signal at a time: wait for its result
     meta = sess["meta"]

@@ -177,70 +177,77 @@ def replay(a: dict) -> dict:
     def first_entry(lst):
         return min((s["entry"] for s in lst["signals"]), default=lst.get("created") or "")
 
+    queue = []
     for lst in sorted(a["lists"].values(), key=first_entry):
         row = {"id": lst["id"], "window": lst.get("window"), "first": first_entry(lst), "start_balance": bal,
                "start_rec": rec, "trades": [], "pending": 0, "skipped": 0, "wins": 0, "losses": 0,
-               "ties": 0, "direct": 0, "mtg": 0}
-        for s in sorted(lst["signals"], key=lambda x: x["entry"]):
-            r = s["result"]
-            otc_low_payout = s.get("pair", "").lower().endswith("_otc") and s.get("payout", 0) < 80
-            if r == "AVOID" or (otc_low_payout and r not in ("WIN", "WIN1", "DOJI", "TIE", "LOSS_TIE")):
-                row["skipped"] += 1
-                continue
-            if blocked:
-                row["pending"] += 1
-                continue
-            if r in ("PENDING", "MTG_WAIT"):
-                age = (now - datetime.fromisoformat(s["entry"])).total_seconds()
-                if age > STALE_MINUTES * 60:        # long past: unverifiable, don't hold the whole ledger hostage
-                    row["skipped"] += 1
-                else:
-                    blocked = True                  # a stake depends on the previous outcome, so wait for it
-                    row["pending"] += 1
-                continue
-            if r not in SETTLED:                    # NO DATA: no verifiable trade
-                row["skipped"] += 1
-                continue
-            if bal < base - EPS:                    # can't place even one base stake
-                busted = True
-                row["skipped"] += 1
-                continue
-            p = s["payout"] / 100.0
-            last_p = p
-            in_rec = rec > EPS
-            s1, s2_plan = plan(rec, base, mult, p, bal)
-            s2 = 0.0
-            if r == "WIN":
-                net, out, icon = round(s1 * p, 2), "W", "✅"
-                row["direct"] += 1
-            elif r in ("TIE", "DOJI"):
-                # User-configured simulation rule: credit the entry payout as a win.
-                net, out, icon = round(s1 * p, 2), "W", "💢✅"
-            else:                                   # entry candle lost -> martingale step
-                s2 = s2_plan
-                if r in ("WIN1", "LOSS_TIE") and s2 > 0:
-                    net, out, icon = round(-s1 + s2 * p, 2), "W", "💢✅¹" if r == "LOSS_TIE" else "✅¹"
-                    row["mtg"] += 1
-                else:                               # lost both (or could not afford the MTG leg)
-                    net, out, icon = round(-(s1 + s2), 2), "L", "❌"
-            new_rec = max(0.0, round(rec - net, 2))  # a loss adds to the recovery amount, a win pays it down
-            recovered = in_rec and new_rec <= EPS
-            rec = 0.0 if new_rec <= EPS else new_rec
-            bal = round(bal + net, 2)
-            if recovered:
-                recoveries += 1
-            peak = max(peak, bal)
-            max_dd = max(max_dd, peak - bal)
-            max_stake = max(max_stake, s1 + s2)
-            row["trades"].append({"name": s["name"], "side": s["side"], "entry": s["entry"], "result": r,
-                                  "mode": "RECOVERY" if in_rec else "NORMAL", "stake1": s1, "stake2": s2,
-                                  "net": net, "icon": icon, "recovered": recovered, "balance": bal, "rec": rec})
-            key = {"W": "wins", "L": "losses", "T": "ties"}[out]
-            row[key] += 1
-            tot[key] += 1
-            tot["trades"] += 1
-        row.update(end_balance=bal, end_rec=rec, pnl=round(bal - row["start_balance"], 2))
+               "ties": 0, "direct": 0, "mtg": 0, "end_balance": bal, "end_rec": rec, "pnl": 0.0}
         rows.append(row)
+        queue += [(s, row) for s in lst["signals"]]
+
+    # One timeline across ALL lists: an unsettled signal only holds back trades that come after it.
+    for s, row in sorted(queue, key=lambda q: q[0]["entry"]):
+        r = s["result"]
+        otc_low_payout = s.get("pair", "").lower().endswith("_otc") and s.get("payout", 0) < 80
+        if r == "AVOID" or (otc_low_payout and r not in ("WIN", "WIN1", "DOJI", "TIE", "LOSS_TIE")):
+            row["skipped"] += 1
+            continue
+        if blocked:
+            row["pending"] += 1
+            continue
+        if r in ("PENDING", "MTG_WAIT"):
+            age = (now - datetime.fromisoformat(s["entry"])).total_seconds()
+            if age > STALE_MINUTES * 60:        # long past: unverifiable, don't hold the whole ledger hostage
+                row["skipped"] += 1
+            else:
+                blocked = True                  # a stake depends on the previous outcome, so wait for it
+                row["pending"] += 1
+            continue
+        if r not in SETTLED:                    # NO DATA: no verifiable trade
+            row["skipped"] += 1
+            continue
+        if bal < base - EPS:                    # can't place even one base stake
+            busted = True
+            row["skipped"] += 1
+            continue
+        p = s["payout"] / 100.0
+        last_p = p
+        in_rec = rec > EPS
+        if not row["trades"]:
+            row["start_balance"], row["start_rec"] = bal, rec
+        s1, s2_plan = plan(rec, base, mult, p, bal)
+        s2 = 0.0
+        if r == "WIN":
+            net, out, icon = round(s1 * p, 2), "W", "✅"
+            row["direct"] += 1
+        elif r in ("TIE", "DOJI"):
+            # User-configured simulation rule: credit the entry payout as a win.
+            net, out, icon = round(s1 * p, 2), "W", "💢✅"
+        else:                                   # entry candle lost -> martingale step
+            s2 = s2_plan
+            if r in ("WIN1", "LOSS_TIE") and s2 > 0:
+                net, out, icon = round(-s1 + s2 * p, 2), "W", "💢✅¹" if r == "LOSS_TIE" else "✅¹"
+                row["mtg"] += 1
+            else:                               # lost both (or could not afford the MTG leg)
+                net, out, icon = round(-(s1 + s2), 2), "L", "❌"
+        new_rec = max(0.0, round(rec - net, 2))  # a loss adds to the recovery amount, a win pays it down
+        recovered = in_rec and new_rec <= EPS
+        rec = 0.0 if new_rec <= EPS else new_rec
+        bal = round(bal + net, 2)
+        if recovered:
+            recoveries += 1
+        peak = max(peak, bal)
+        max_dd = max(max_dd, peak - bal)
+        max_stake = max(max_stake, s1 + s2)
+        row["trades"].append({"name": s["name"], "side": s["side"], "entry": s["entry"], "result": r,
+                              "mode": "RECOVERY" if in_rec else "NORMAL", "stake1": s1, "stake2": s2,
+                              "net": net, "icon": icon, "recovered": recovered, "balance": bal, "rec": rec})
+        key = {"W": "wins", "L": "losses", "T": "ties"}[out]
+        row[key] += 1
+        tot[key] += 1
+        tot["trades"] += 1
+        row["end_balance"], row["end_rec"] = bal, rec
+        row["pnl"] = round(row["pnl"] + net, 2)
 
     nxt1, nxt2 = plan(rec, base, mult, last_p, bal)
     return {"balance": bal, "recovery": rec, "start": a["start"], "pnl": round(bal - a["start"], 2), "rows": rows,
