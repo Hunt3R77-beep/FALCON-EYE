@@ -1417,6 +1417,22 @@ def check_advance_notice(item):
         raise AdvanceNoticeExpired
 
 
+def add_first_trade_amount(caption: str, sess: dict, it: dict) -> str:
+    """The first tradable signal of a session also says how much to stake."""
+    if it.get("ignored") or any(x.get("status") == "sent" and not live.is_ignored(x) for x in sess["items"]):
+        return caption
+    try:
+        uid = sess["user_id"]
+        payout = float(it.get("payout") or 0) or None
+        balance = pnl.replay(pnl.account(uid))["balance"]
+        lines = [line.replace("Next trade", "Trade amount") for line in pnl.next_trade_lines(uid, payout)]
+        extra = "\n".join([caption, "", "💰 FIRST TRADE", f"💵 Balance: {pnl.money(balance)}", *lines])
+        return extra if len(extra.encode("utf-16-le")) // 2 <= 1024 else caption   # photo caption limit
+    except Exception:
+        log.exception("Couldn't add the first trade amount for user %s", sess.get("user_id"))
+        return caption
+
+
 async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Posts one signal to the connected channel at its scheduled time."""
     sid, idx = context.job.data["sid"], context.job.data["idx"]
@@ -1472,6 +1488,7 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 except Exception:
                     log.exception("live direction sticker failed for session %s signal %s", sid, idx)
             caption = live.format_message(it, sess)
+            caption = add_first_trade_amount(caption, sess, it)
             if ignored or (sess.get("meta") or {}).get("message_mode") == "text":
                 check_advance_notice(it)
                 await context.bot.send_message(sess["channel_id"], caption)

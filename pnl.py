@@ -250,7 +250,7 @@ async def refresh_all(uid: int, session) -> None:
         _put(uid, a)
 
 
-def replay(a: dict) -> dict:
+def replay(a: dict, payout: float | None = None) -> dict:
     """Replay every stored list in time order and return balances, per-list rows and totals."""
     base, mult = a["stake"], a["mult"]
     bal, rec, last_p = a["start"], 0.0, 0.85
@@ -258,6 +258,7 @@ def replay(a: dict) -> dict:
     rows, tot = [], {"trades": 0, "wins": 0, "losses": 0, "ties": 0}
     blocked = busted = False
     system, st = "falcon", {}
+    high, resets, topup, just_reset = bal, 0, 0.0, False
     now = signals.now_feed()
 
     def first_entry(lst):
@@ -327,14 +328,16 @@ def replay(a: dict) -> dict:
                 row["mtg"] += 1
             else:                               # lost both (or could not afford the MTG leg)
                 net, out, icon = round(-(s1 + s2), 2), "L", "❌"
-        new_rec = max(0.0, round(rec - net, 2)) if system == "falcon" else 0.0  # a loss adds to the recovery amount, a win pays it down
+        new_rec = max(0.0, round(rec - net, 2)) if system == "falcon" and out != "W" else 0.0   # any win resets the stake  # a loss adds to the recovery amount, a win pays it down
         recovered = in_rec and new_rec <= EPS
         rec = 0.0 if new_rec <= EPS else new_rec
         bal = round(bal + net, 2)
         if recovered:
             recoveries += 1
         peak = max(peak, bal)
-        max_dd = max(max_dd, peak - bal)
+        high = max(high, bal)
+        max_dd = max(max_dd, high - bal)
+        just_reset = False
         max_stake = max(max_stake, s1 + s2)
         row["trades"].append({"name": s["name"], "side": s["side"], "entry": s["entry"], "result": r,
                               "mode": "RECOVERY" if in_rec else "NORMAL", "stake1": s1, "stake2": s2,
@@ -345,7 +348,13 @@ def replay(a: dict) -> dict:
         tot["trades"] += 1
         row["end_balance"], row["end_rec"] = bal, rec
         row["pnl"] = round(row["pnl"] + net, 2)
+        if bal < base - EPS:                    # can't place another stake: refill the demo account
+            topup = round(topup + a["start"] - bal, 2)
+            bal, high, rec, st = a["start"], a["start"], 0.0, {}
+            resets, just_reset = resets + 1, True
 
+    if payout:
+        last_p = payout / 100.0
     if current_system(a) != system:
         system, st, rec = current_system(a), {}, 0.0
     if system == "falcon":
@@ -356,7 +365,8 @@ def replay(a: dict) -> dict:
         settle(system, peek, False, nxt1, last_p)
         nxt2 = stake_for(system, peek, base, mult, last_p, round(bal - nxt1, 2))
     return {"system": system,
-            "balance": bal, "recovery": rec, "start": a["start"], "pnl": round(bal - a["start"], 2), "rows": rows,
+            "balance": bal, "recovery": rec, "start": a["start"], "pnl": round(bal - a["start"] - topup, 2),
+            "resets": resets, "just_reset": just_reset, "rows": rows,
             "peak": peak, "max_dd": round(max_dd, 2), "max_stake": round(max_stake, 2), "recoveries": recoveries,
             "busted": busted or bal < base - EPS, "blocked": blocked, "next_stake": nxt1, "next_mtg": nxt2,
             "last_payout": round(last_p * 100, 1), **tot}
@@ -409,7 +419,7 @@ def home_text(uid: int) -> str:
              f"🧮 System: {SYSTEMS[r['system']]}",
              f"💵 Balance: {money(r['balance'])}   (start {money(a['start'])})",
              f"📈 Total PNL: {signed(r['pnl'])}  ({roi:+.1f}%)",
-             _status(a, r), signals.LINE,
+             _status(a, r), f"♻️ Auto resets: {r['resets']}", signals.LINE,
              f"📋 Lists: {len(r['rows'])} · Trades: {r['trades']} · Wins {r['wins']} · Losses {r['losses']}"
              + (f" · Ties {r['ties']}" if r["ties"] else ""),
              f"🎯 Win rate: {_rate(r['wins'], r['losses'])}",
@@ -474,10 +484,18 @@ def summary_line(uid: int, list_id: int) -> str:
             + (f" · 🔁 recovering {money(r['recovery'])}" if r["recovery"] > EPS else ""))
 
 
-def next_trade_lines(uid: int) -> list[str]:
+def next_trade_lines(uid: int, payout: float | None = None) -> list[str]:
+    lines = _next_trade_lines(uid, payout)
+    a = account(uid)
+    if replay(a)["just_reset"]:
+        lines.insert(0, f"♻️ Balance ran out: auto reset to {money(a['start'])}")
+    return lines
+
+
+def _next_trade_lines(uid: int, payout: float | None) -> list[str]:
     """What to stake on the NEXT signal under the Falcon plan (shown in Signal Checker under the PNL line)."""
     a = account(uid)
-    r = replay(a)
+    r = replay(a, payout)
     if r["busted"]:
         return ["➡️ Next trade: balance is below one stake (reset the demo account in 💰 PNL → Settings)"]
     tail = " · updates when pending results settle" if r["blocked"] else ""
