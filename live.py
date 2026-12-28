@@ -319,6 +319,8 @@ def format_result(it: dict, sess: dict, mm_lines: list[str] | None = None) -> st
              f"ASSET    {it['name'].upper()}", f"SIDE     {side} / {action}",
              f"TIME     {entry.strftime('%I:%M %p')} → {close_entry.strftime('%I:%M %p')}",
              f"ZONE     {signals.tz_label()}"]
+    if it.get("mtg_side") and is_mtg:
+        lines.append(f"MTG SIDE {it['mtg_side']} (changed)")
     if it.get("price_open") is not None or it.get("price_close") is not None:
         lines.append(f"PRICE    {_price(it.get('price_open'))} → {_price(it.get('price_close'))}")
     lines += [f"BROKER   {_broker_name(it)}", f"PAYOUT   {float(it.get('payout') or 0):.0f}%",

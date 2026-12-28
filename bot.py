@@ -1351,7 +1351,7 @@ async def sync_live_pnl(sid: int, session) -> list[str]:
     live_signals = [signals.Signal(
         item["pair"], item["entry"], item["side"], name=item.get("name", ""),
         broker=item.get("broker", "quotex"), payout=float(item.get("payout") or signals.DEFAULT_PAYOUT),
-        result=item.get("result") or "PENDING") for item in live_items]
+        result=item.get("result") or "PENDING", mtg_side=item.get("mtg_side", "")) for item in live_items]
     if not live_signals:
         return []
 
@@ -1434,6 +1434,51 @@ def add_first_trade_amount(caption: str, sess: dict, it: dict) -> str:
         return caption
 
 
+MTG_CHECK_SECOND = 54       # read the entry candle ~5 seconds before it closes
+
+
+def schedule_mtg_check(app, sid: int, idx: int, it: dict) -> None:
+    due = datetime.fromisoformat(it["entry"]) + timedelta(seconds=MTG_CHECK_SECOND)
+    delay = (due - signals.now_feed()).total_seconds()
+    if delay > 0 and not it.get("ignored"):      # nothing to advise on an AVOID signal
+        app.job_queue.run_once(mtg_direction_job, delay, data={"sid": sid, "idx": idx},
+                               name=f"mtgdir:{sid}:{idx}", job_kwargs={"misfire_grace_time": 3})
+
+
+async def mtg_direction_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """If the entry candle's pressure is against the signal, send the MTG entry the other way."""
+    sid, idx = context.job.data["sid"], context.job.data["idx"]
+    sess = live.get(sid)
+    it = sess["items"][idx] if sess else None
+    if not it or it.get("status") != "sent" or it.get("result") or it.get("ignored"):
+        return
+    entry = datetime.fromisoformat(it["entry"])
+    close = entry + timedelta(minutes=1)
+    broker = it.get("broker", "quotex")
+    try:
+        payload = await asyncio.wait_for(feed.api_get(context.application.bot_data["session"], "/candles",
+                                                      broker=broker, pair=it["pair"], count=10), 4)
+        frame = feed.parse_candles(payload, broker)
+        key = pd.Timestamp(entry + timedelta(minutes=0 if signals.CANDLE_TIME_IS_OPEN else 1))
+        if frame is None or key not in frame.index:
+            log.warning("MTG check: entry candle not in feed yet for session %s signal %s", sid, idx)
+            return
+        pressure = candle_pressure(frame.loc[[key]].iloc[-1])
+        side = str(it["side"]).upper()
+        if pressure not in ("CALL", "PUT") or pressure == side or signals.now_feed() >= close:
+            return
+        arrow = "⬆️" if pressure == "CALL" else "⬇️"
+        await context.bot.send_message(
+            sess["channel_id"],
+            f"🔄 MTG DIRECTION CHANGE\n{signals.LINE}\nASSET    {it['name'].upper()}\n"
+            f"ENTRY    {side}\nMTG      {pressure} {arrow}\n"
+            f"TIME     {signals.feed_to_display(close):%H:%M}\n{signals.LINE}\n"
+            f"Only if the entry loses: take MTG as {pressure}.")
+        live.update_item(sid, idx, mtg_side=pressure)      # result is scored with the direction sent
+    except Exception:
+        log.warning("MTG direction check failed for session %s signal %s", sid, idx, exc_info=True)
+
+
 async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Posts one signal to the connected channel at its scheduled time."""
     sid, idx = context.job.data["sid"], context.job.data["idx"]
@@ -1512,6 +1557,7 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     check_advance_notice(it)
                     await context.bot.send_message(sess["channel_id"], caption)
             live.set_status(sid, idx, "sent")
+            schedule_mtg_check(context.application, sid, idx, it)
         except AdvanceNoticeExpired:
             live.set_status(sid, idx, "missed")
             log.info("Advance signal skipped for insufficient notice: %s/%s", sid, idx)
@@ -1533,6 +1579,7 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if not sess or not it or it["status"] != "sent" or it.get("result"):
         return                                       # not posted (or cancelled), or already has a result
     sg = signals.Signal(it["pair"], it["entry"], it["side"], name=it["name"], payout=float(it.get("payout") or signals.DEFAULT_PAYOUT))
+    sg.mtg_side = it.get("mtg_side", "")
     sg.broker = it.get("broker", "quotex")
     try:
         await signals.check_signals(context.application.bot_data["session"], [sg])

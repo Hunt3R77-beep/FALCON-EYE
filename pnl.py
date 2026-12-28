@@ -86,7 +86,7 @@ def sync(uid: int, list_id: int, meta: dict | None, sigs: list) -> None:
         "created": (meta or {}).get("created") or signals.now_feed().isoformat(),
         "signals": [{"name": s.name or s.pair, "pair": s.pair, "side": s.side, "entry": s.entry,
                      "broker": getattr(s, "broker", "quotex"), "strategy": s.strategy,
-                     "payout": s.payout, "result": s.result} for s in sigs],
+                     "payout": s.payout, "result": s.result, "mtg_side": getattr(s, "mtg_side", "")} for s in sigs],
     }
     _put(uid, a)
 
@@ -281,7 +281,7 @@ async def refresh_all(uid: int, session) -> None:
     if not todo:
         return
     objs = [signals.Signal(x["pair"], x["entry"], x["side"], payout=x["payout"], name=x["name"],
-                           broker=x.get("broker", "quotex"), result=x["result"]) for x in todo]
+                           broker=x.get("broker", "quotex"), result=x["result"], mtg_side=x.get("mtg_side", "")) for x in todo]
     try:
         await signals.check_signals(session, objs)
     except Exception:

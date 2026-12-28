@@ -102,6 +102,7 @@ class Signal:
     oos_n: int = 0
     strategy: str = "time"
     filter_rate: float = 0.0
+    mtg_side: str = ""          # set when the MTG entry was told to go the other way
 
 
 # ---------- history + patterns ----------
@@ -1603,7 +1604,8 @@ def evaluate(s: Signal, df, now: datetime) -> str:
         return "NO DATA"
     if d1 == 0:
         return "LOSS_TIE"
-    return "WIN1" if d1 == want else "LOSS"
+    mtg_want = {"CALL": 1, "PUT": -1}.get(s.mtg_side, want)
+    return "WIN1" if d1 == mtg_want else "LOSS"
 
 
 async def check_signals(session, sigs: list[Signal], broker: str | None = None) -> list[Signal]:
