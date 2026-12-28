@@ -1151,8 +1151,9 @@ def top_falcons_text() -> str:
     def add_signal(uid, item, require_sent: bool = False) -> None:
         if require_sent and item.get("status") not in ("pending", "sent"):
             return
-        otc_low_payout = item.get("pair", "").lower().endswith("_otc") and float(item.get("payout") or 0) < 80
-        if item.get("result") == "AVOID" or otc_low_payout:
+        paid = float(item.get("payout") or 0)
+        low_payout = paid < 80 and (paid > 0 or item.get("pair", "").lower().endswith("_otc"))
+        if item.get("result") == "AVOID" or low_payout:
             return
         try:
             entry = datetime.fromisoformat(item["entry"])
@@ -1476,7 +1477,8 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     it["payout"] = float(payout)
             except Exception:
                 log.exception("Live payout refresh failed for %s", it["pair"])
-            ignored = it["pair"].lower().endswith("_otc") and float(it.get("payout") or 0) < 80
+            payout_now = float(it.get("payout") or 0)
+            ignored = payout_now < 80 and (payout_now > 0 or it["pair"].lower().endswith("_otc"))
             it["ignored"] = ignored
             live.update_item(sid, idx, payout=it.get("payout"), ignored=ignored)
             check_advance_notice(it)
@@ -2796,14 +2798,12 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         state.clear()
         state.update(broker=broker, market=parts[2])
         await show(q, "Select payout", InlineKeyboardMarkup([
-            [btn("No minimum", "lsess:pay:0", "primary")] if parts[2] == "real" else
             [btn(f"{p}%", f"lsess:pay:{p}", "primary") for p in (80, 90)],
             [btn("Back", f"lsess:broker:{broker}", "danger")]]))
     elif action == "pairs" and state.get("market") in ("otc", "real", "both"):
         await show_live_pair_options(q, state)
     elif action == "payout" and state.get("market") in ("otc", "real", "both"):
         await show(q, "Select payout", InlineKeyboardMarkup([
-            [btn("No minimum", "lsess:pay:0", "primary")] if state["market"] == "real" else
             [btn(f"{p}%", f"lsess:pay:{p}", "primary") for p in (80, 90)],
             [btn("Back", f"lsess:broker:{state['broker']}", "danger")]]))
     elif action == "heat" and state.get("market") in ("otc", "real", "both"):
@@ -2819,7 +2819,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif action in ("color", "addcolor", "pick", "allpairs", "clearpairs") and state.get("market") in ("otc", "real", "both"):
         await show_live_pair_options(q, state)
     elif action == "pay" and state.get("market") in ("otc", "real", "both"):
-        if (state["market"] == "real") != (parts[2] == "0"):
+        if parts[2] not in ("80", "90"):
             await q.answer("Select a valid payout for this market.", show_alert=True)
             return
         state["min_payout"] = int(parts[2])
@@ -2979,23 +2979,21 @@ async def live_scan_progress(bot, sid, percent, detail):
 
 def live_market_label(meta):
     market = meta.get("market", "both")
-    if market == "real":
-        return "Live · no payout minimum"
-    floor = max(80, meta.get("min_payout", 80))
-    return f"{'OTC + Live' if market == 'both' else 'OTC'} · OTC payout ≥ {floor}%" + (
-        " · Live has no payout minimum" if market == "both" else "")
+    floor = max(80, meta.get("min_payout") or 80)
+    name = {"real": "Live", "otc": "OTC"}.get(market, "OTC + Live")
+    return f"{name} · payout ≥ {floor}%"
 
 
 def live_market_pairs(markets, meta):
-    """Apply the payout floor to OTC symbols only."""
+    """The selected payout applies to every pair, OTC and Live alike (never below 80%)."""
     market = meta.get("market", "both")
-    floor = max(80, meta.get("min_payout", 80))
+    floor = max(80, meta.get("min_payout") or 80)
     selected = []
     for item in markets.values():
         otc = item["symbol"].lower().endswith("_otc")
         if (market == "otc" and not otc) or (market == "real" and otc):
             continue
-        if otc and signals._payout(item) < floor:
+        if signals._payout(item) < floor:
             continue
         selected.append(item)
     return sorted(selected, key=lambda item: (-signals._payout(item), item["symbol"]))
@@ -3368,7 +3366,7 @@ async def _auto_live_scan(context, sid) -> None:
                 start = next_entry_minute(signals.now_feed())
                 _, candidates, _ = await asyncio.wait_for(signals.generate_future(
                     session, pairs=[pair], broker=broker,
-                    min_payout=max(80, meta["min_payout"]) if pair.lower().endswith("_otc") else 0,
+                    min_payout=max(80, meta["min_payout"]),
                     strategy_mode=("trend", "time") if pro else LIVE_STRATEGIES,
                     window=(start, start + timedelta(minutes=horizon + 2)),
                     all_candidates=True), timeout=120)

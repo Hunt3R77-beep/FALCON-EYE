@@ -311,7 +311,7 @@ def format_result(it: dict, sess: dict, mm_lines: list[str] | None = None) -> st
     title = "🏆 FALCON EYE RESULT"
     sub = "💰 MTG WIN · STEP 1" if result == "WIN1" else RESULT_LABEL.get(result, "❓ RESULT UNAVAILABLE")
     if is_ignored(it):
-        sub = (sub + " · IGNORE ⚠️") if result in ("WIN", "WIN1", "DOJI", "TIE", "LOSS_TIE") else "⚠️ IGNORE · " + sub
+        sub = (sub + " · AVOID ⚠️") if result in ("WIN", "WIN1", "DOJI", "TIE", "LOSS_TIE") else "⚠️ AVOID · " + sub
     lines = [title, f"╔════════════════════════════╗", f"║  {icon}  {side}  {action}  ║",
              f"╚════════════════════════════╝", sub, signals.LINE,
              f"ASSET    {it['name'].upper()}", f"SIDE     {side} / {action}",
@@ -448,7 +448,7 @@ def format_message(it: dict, sess: dict | None = None) -> str:
     entry = signals.feed_to_display(datetime.fromisoformat(it["entry"]))
     icon, action, side = _side_details(it["side"])
     if is_ignored(it):
-        return "\n".join(["⚠️ IGNORE SIGNAL", signals.LINE, f"ASSET    {it['name'].upper()}",
+        return "\n".join(["⚠️ AVOID SIGNAL", signals.LINE, f"ASSET    {it['name'].upper()}",
                           f"PAYOUT   {float(it.get('payout') or 0):.0f}%",
                           f"ENTRY    {entry.strftime('%I:%M %p')} ({signals.tz_label()})",
                           f"BROKER   {_broker_name(it)}", "Payout below 80%", signals.LINE, f"🕊 {signals.BOT_NAME}"])

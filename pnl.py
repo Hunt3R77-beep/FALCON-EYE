@@ -320,7 +320,8 @@ def replay(a: dict, payout: float | None = None) -> dict:
     # One timeline across ALL lists: an unsettled signal only holds back trades that come after it.
     for s, row in sorted(queue, key=lambda q: q[0]["entry"]):
         r = s["result"]
-        otc_low_payout = s.get("pair", "").lower().endswith("_otc") and s.get("payout", 0) < 80
+        paid = float(s.get("payout") or 0)
+        otc_low_payout = paid < 80 and (paid > 0 or s.get("pair", "").lower().endswith("_otc"))
         if r == "AVOID" or (otc_low_payout and r not in ("WIN", "WIN1", "DOJI", "TIE", "LOSS_TIE")):
             row["skipped"] += 1
             continue
