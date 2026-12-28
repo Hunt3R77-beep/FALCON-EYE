@@ -1526,6 +1526,11 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:
             # Keep the already scheduled direction if the latest feed check fails.
             log.exception("Pulse Supertrend refresh failed before live post for session %s signal %s", sid, idx)
+    if it.get("confirm_pressure") and await pressure_blocks(context, it):
+        live.set_status(sid, idx, "cancelled")       # scanning carries on for the next slot
+        await live_scan_progress(context.bot, sid, 100,
+                                 f"{it['name']} skipped: pressure did not allow it. Scanning again.")
+        return
     if live.classify_entry(it["entry"], signals.now_feed()) == "missed":
         live.set_status(sid, idx, "missed")          # too late to be useful (e.g. bot was down)
     else:
@@ -3558,12 +3563,35 @@ async def finish_timed_progress(bot, sid, detail):
     await live_scan_progress(bot, sid, 100, detail)
 
 
+TIMED_GAP_MINUTES = max(1, int(os.getenv("LIVE_TIMED_GAP_MINUTES", "3")))   # entries at :00, :03, :06 ...
+TIMED_POST_LEAD = 45        # with pressure ON: check and post this many seconds before entry
+
+
+def grid_entry(next_open: datetime) -> datetime:
+    """First entry time on the gap pattern at or after the next candle."""
+    return next_open + timedelta(minutes=-next_open.minute % TIMED_GAP_MINUTES)
+
+
+async def pressure_blocks(context, it: dict) -> bool:
+    """True when pressure is against a scheduled Advance/Deep signal just before it posts."""
+    try:
+        frame, minute = await asyncio.wait_for(candle_frame(context.application.bot_data["session"],
+                                                            it.get("broker", "quotex"), it["pair"]), 4)
+        pressure = None if frame is None else timed_pressure(frame, minute)
+    except Exception as exc:
+        log.warning("Pressure check failed for %s: %r", it["pair"], exc)
+        return True                              # pressure was asked for and can't be confirmed
+    log.info("Scheduled signal %s %s: pressure %s", it["pair"], it["side"], pressure)
+    return pressure is not None and pressure != it["side"].upper()
+
+
 async def timed_live_scan(context, sid, meta):
-    """Scan for the next M1 open while enough posting time remains."""
+    """Scan as a candle opens and schedule the signal on the next gap slot."""
     deep = meta.get("scan_mode") == "deep"
     now = signals.now_feed()
-    entry = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
-    if (entry - now).total_seconds() < 48:
+    next_open = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    entry = grid_entry(next_open)
+    if (next_open - now).total_seconds() < 48:
         return
     session = context.application.bot_data["session"]
     broker = meta["broker"]
@@ -3575,11 +3603,11 @@ async def timed_live_scan(context, sid, meta):
     pairs = await get_live_scan_pairs(session, markets, meta)
     if meta.get("pair_mode") != "heat_auto":
         pairs = sorted(pairs, key=lambda item: item["symbol"])
-    if not pairs or (entry - signals.now_feed()).total_seconds() < 40:
+    if not pairs or (next_open - signals.now_feed()).total_seconds() < 40:
         return
     cursor = meta.get("cursor", 0) % len(pairs)
     for _ in range(len(pairs)):
-        remaining = (entry - signals.now_feed()).total_seconds() - 40
+        remaining = (next_open - signals.now_feed()).total_seconds() - 40
         if remaining < 1:
             break
         current = live.get(sid)
@@ -3597,14 +3625,12 @@ async def timed_live_scan(context, sid, meta):
                 continue
             side, votes = (deep_scan.evaluate(frame) if deep else
                            advance_scan.evaluate(frame, meta.get("confirmations", 3)))
-            if side and meta.get("pressure", False) and timed_pressure(frame, minute) != side:
-                continue
         except Exception as exc:
             log.debug("Timed scan skipped %s: %r", market["symbol"], exc)
             continue
         if not side:
             continue
-        if (entry - signals.now_feed()).total_seconds() < 40:
+        if (next_open - signals.now_feed()).total_seconds() < 40:
             return
         current = live.get(sid)
         if not current or current["meta"].get("stopped") or has_queued_signal(current) or awaiting_result(current):
@@ -3615,10 +3641,14 @@ async def timed_live_scan(context, sid, meta):
                                 ta_votes=sum(v == direction for v in votes.values()))
         for idx in live.append_signals(sid, [signal]):
             live.update_item(sid, idx, **({"deep_scan": True} if deep else {"advance_scan": True}),
-                             post_at=signals.now_feed().isoformat(), indicator_votes=votes)
+                             confirm_pressure=bool(meta.get("pressure")), indicator_votes=votes,
+                             post_at=(entry - timedelta(seconds=TIMED_POST_LEAD) if meta.get("pressure")
+                                      else signals.now_feed()).isoformat())
             schedule_live(context.application, sid, idx)
-            await finish_timed_progress(context.bot, sid, f"Next signal queued for {signals.feed_to_display(entry):%H:%M}. "
-                                        f"{scan_name(meta)} is waiting for its result.")
+            note = ("Pressure is checked before it posts." if meta.get("pressure")
+                    else f"{scan_name(meta)} is waiting for its result.")
+            await finish_timed_progress(context.bot, sid,
+                                        f"Next signal queued for {signals.feed_to_display(entry):%H:%M}. {note}")
             return
 
 
