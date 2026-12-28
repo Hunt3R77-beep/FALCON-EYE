@@ -1446,7 +1446,7 @@ def schedule_mtg_check(app, sid: int, idx: int, it: dict) -> None:
 
 
 async def mtg_direction_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """If the entry candle's pressure is against the signal, send the MTG entry the other way."""
+    """Pressure against the signal at second 54: MTG goes the other way. Otherwise it stays."""
     sid, idx = context.job.data["sid"], context.job.data["idx"]
     sess = live.get(sid)
     it = sess["items"][idx] if sess else None
@@ -1455,28 +1455,44 @@ async def mtg_direction_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     entry = datetime.fromisoformat(it["entry"])
     close = entry + timedelta(minutes=1)
     broker = it.get("broker", "quotex")
+    side = str(it["side"]).upper()
+    key = pd.Timestamp(entry + timedelta(minutes=0 if signals.CANDLE_TIME_IS_OPEN else 1))
+    report = "the feed never returned the running candle, so nothing could be checked"
     try:
-        payload = await asyncio.wait_for(feed.api_get(context.application.bot_data["session"], "/candles",
-                                                      broker=broker, pair=it["pair"], count=10), 4)
-        frame = feed.parse_candles(payload, broker)
-        key = pd.Timestamp(entry + timedelta(minutes=0 if signals.CANDLE_TIME_IS_OPEN else 1))
-        if frame is None or key not in frame.index:
-            log.warning("MTG check: entry candle not in feed yet for session %s signal %s", sid, idx)
-            return
-        pressure = candle_pressure(frame.loc[[key]].iloc[-1])
-        side = str(it["side"]).upper()
-        if pressure not in ("CALL", "PUT") or pressure == side or signals.now_feed() >= close:
-            return
-        arrow = "⬆️" if pressure == "CALL" else "⬇️"
-        await context.bot.send_message(
-            sess["channel_id"],
-            f"🔄 MTG DIRECTION CHANGE\n{signals.LINE}\nASSET    {it['name'].upper()}\n"
-            f"ENTRY    {side}\nMTG      {pressure} {arrow}\n"
-            f"TIME     {signals.feed_to_display(close):%H:%M}\n{signals.LINE}\n"
-            f"Only if the entry loses: take MTG as {pressure}.")
-        live.update_item(sid, idx, mtg_side=pressure)      # result is scored with the direction sent
-    except Exception:
+        while signals.now_feed() < close - timedelta(seconds=1):
+            payload = await asyncio.wait_for(feed.api_get(context.application.bot_data["session"], "/candles",
+                                                          broker=broker, pair=it["pair"], count=10), 3)
+            frame = feed.parse_candles(payload, broker)
+            if frame is None or key not in frame.index:
+                await asyncio.sleep(1)                      # running candle not published yet: try again
+                continue
+            candle = frame.loc[[key]].iloc[-1]
+            pressure = candle_pressure(candle)
+            values = " ".join(f"{n[0].upper()} {float(candle[n]):.5f}" for n in ("open", "high", "low", "close"))
+            report = f"pressure {pressure}, signal {side} ({values})"
+            if pressure not in ("CALL", "PUT") or pressure == side:
+                report += " → no change"
+            elif signals.now_feed() >= close:
+                report += " → too late, candle already closed"
+            else:
+                arrow = "⬆️" if pressure == "CALL" else "⬇️"
+                await context.bot.send_message(
+                    sess["channel_id"],
+                    f"🔄 MTG DIRECTION CHANGE\n{signals.LINE}\nASSET    {it['name'].upper()}\n"
+                    f"ENTRY    {side}\nMTG      {pressure} {arrow}\n"
+                    f"TIME     {signals.feed_to_display(close):%H:%M}\n{signals.LINE}\n"
+                    f"Only if the entry loses: take MTG as {pressure}.")
+                live.update_item(sid, idx, mtg_side=pressure)   # result is scored with the direction sent
+                report += f" → MTG changed to {pressure}"
+            break
+    except Exception as e:
+        report = f"check failed ({type(e).__name__}: {e})"
         log.warning("MTG direction check failed for session %s signal %s", sid, idx, exc_info=True)
+    log.info("MTG check session %s signal %s %s: %s", sid, idx, it["pair"], report)
+    try:                                                        # private note so the owner can verify it
+        await context.bot.send_message(sess["user_id"], f"🔎 MTG check · {it['name']}: {report}")
+    except Exception:
+        log.warning("Couldn't send the MTG check note for session %s", sid, exc_info=True)
 
 
 async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
