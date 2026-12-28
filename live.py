@@ -374,8 +374,8 @@ def partial_tables(items: list) -> list[str]:
     return out
 
 
-def _table_report_parts(sess: dict, heading: str) -> list[str]:
-    """Session report in the future-list layout (HTML), at most 40 signals per message."""
+def _table_report_parts(sess: dict, heading: str, size: int = 40) -> list[str]:
+    """Session report in the future-list layout (HTML), at most `size` signals per message."""
     posted = sorted((i for i in sess["items"] if i["status"] == "sent"),
                     key=lambda i: datetime.fromisoformat(i["entry"]))
     if not posted:
@@ -399,13 +399,13 @@ def _table_report_parts(sess: dict, heading: str) -> list[str]:
               signals.LINE, totals, signals.LINE]
     footer = [f"🎯 Session accuracy: {_rate(t['wins'], t['wins'] + t['losses'])} ({t['wins']}W / {t['losses']}L)",
               *session_run_lines(sess), f"🕊 {signals.BOT_NAME}"]
-    total = (len(posted) + 39) // 40
+    total = (len(posted) + size - 1) // size
     parts = []
     for part in range(total):
         content = [html.escape(x) for x in header] if part == 0 else []
         if total > 1:
             content.append(f"📊 PART {part + 1}/{total}")
-        content += partial_tables(posted[part * 40:(part + 1) * 40])
+        content += partial_tables(posted[part * size:(part + 1) * size])
         if part == total - 1:
             content += [html.escape(x) for x in footer]
         parts.append("\n".join(content))
@@ -413,7 +413,7 @@ def _table_report_parts(sess: dict, heading: str) -> list[str]:
 
 
 def format_partial_report_parts(sess: dict) -> list[str]:
-    return _table_report_parts(sess, "PARTIAL REPORT")
+    return _table_report_parts(sess, "PARTIAL REPORT", size=25)
 
 
 def format_partial_report(sess: dict) -> str:
