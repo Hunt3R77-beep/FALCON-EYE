@@ -1664,12 +1664,14 @@ async def finish_check(tg_bot, sid: int) -> None:
         except Exception:
             log.debug("Could not unlock completed session menu", exc_info=True)
     t = live.tally(sess)
-    parts = report_parts.split(live.format_report(sess), "❐ M1 ") if t["total"] else []
+    parts = live.format_report_parts(sess) if t["total"] else []
     report_posted = not parts
     if parts:
         try:
             for part in parts:
-                await tg_bot.send_message(sess["channel_id"], report_user_line(sess["user_id"]) + "\n\n" + part)
+                await tg_bot.send_message(sess["channel_id"],
+                                          html.escape(report_user_line(sess["user_id"])) + "\n\n" + part,
+                                          parse_mode="HTML")
             report_posted = True
         except Exception:
             log.exception("session report post failed")
@@ -3558,13 +3560,13 @@ async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             continue
         try:
             chunks = live.format_partial_report_parts(sess)
-            destinations = [(sess["channel_id"], report_user_line(sess["user_id"]) + "\n" + chunk) for chunk in chunks]
+            destinations = [(sess["channel_id"], html.escape(report_user_line(sess["user_id"])) + "\n" + chunk) for chunk in chunks]
             if AUTO_RESULTS_GROUP_ID is not None:
                 destinations.extend((AUTO_RESULTS_GROUP_ID,
-                    report_user_line(sess["user_id"]) + "\n" + chunk) for chunk in chunks)
+                    html.escape(report_user_line(sess["user_id"])) + "\n" + chunk) for chunk in chunks)
             for destination, message in destinations:
                 try:
-                    await context.bot.send_message(destination, message)
+                    await context.bot.send_message(destination, message, parse_mode="HTML")
                 except Exception:
                     log.exception("Partial live report delivery failed for session %s", sess["id"])
             live.update_session_meta(sess["id"], last_partial=now.isoformat())

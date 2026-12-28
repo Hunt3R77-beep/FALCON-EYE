@@ -374,90 +374,58 @@ def partial_tables(items: list) -> list[str]:
     return out
 
 
-def format_partial_report_parts(sess: dict) -> list[str]:
-    """Split posted signals into chronological parts of at most 40."""
+def _table_report_parts(sess: dict, heading: str) -> list[str]:
+    """Session report in the future-list layout (HTML), at most 40 signals per message."""
     posted = sorted((i for i in sess["items"] if i["status"] == "sent"),
                     key=lambda i: datetime.fromisoformat(i["entry"]))
     if not posted:
         return ["No signals posted yet."]
     t = tally(sess)
-    settled = t["wins"] + t["losses"]
-    entries = [signals.feed_to_display(datetime.fromisoformat(i["entry"])) for i in posted]
     meta = sess.get("meta") or {}
-    window = meta.get("window") or (
-        f"{entries[0]:%H:%M} - {entries[-1] + timedelta(minutes=1):%H:%M}")
-    title = "📊 PARTIAL LIVE SESSION"
-    if meta.get("partial_minutes"):
-        title += f" · {meta['partial_minutes']} MIN"
-    counts = f"Total: {t['total']} | Wins: {t['wins']} | Losses: {t['losses']}"
-    if t["ties"]:
-        counts += f" | Dojis: {t['ties']}"
-    if t["avoids"]:
-        counts += f" | Avoid: {t['avoids']}"
-    if t["nodata"]:
-        counts += f" | No result: {t['nodata']}"
-    header = [title, "▬▬ FALCON EYE SESSION REPORT ▬▬", signals.LINE,
+    entries = [signals.feed_to_display(datetime.fromisoformat(i["entry"])) for i in posted]
+    window = meta.get("window") or f"{entries[0]:%H:%M} - {entries[-1] + timedelta(minutes=1):%H:%M}"
+    brokers = {i.get("broker", "quotex") for i in posted}
+    broker = ("POCKET OPTION" if brokers == {"pocket_option"} else
+              "QUOTEX" if brokers == {"quotex"} else "MIXED BROKERS")
+    totals = f"Total: {t['total']}  |  Wins: {t['wins']}  |  Losses: {t['losses']}"
+    for label, key in (("Avoid", "avoids"), ("Dojis", "ties"), ("No data", "nodata")):
+        if t[key]:
+            totals += f" | {label}: {t[key]}"
+    pending = sum(not i.get("result") for i in posted)
+    if pending:
+        totals += f" | Pending: {pending}"
+    header = [f"▬▬ {signals.BOT_NAME.upper()} {heading} ▬▬", f"BROKER: {broker}", signals.LINE,
               f"📅 - {entries[0]:%Y-%m-%d}", f"⏱ {window} {signals.tz_label()}",
-              signals.LINE, counts]
-    if t["mtg"]:
-        header += [f"🎯 Win rate: {_rate(t['wins'], settled)} incl. MTG 1 · {_rate(t['direct'], settled)} direct",
-                   f"✅ Direct wins {t['direct']} · ✅¹ MTG 1 wins {t['mtg']}"]
-    else:
-        header.append(f"🎯 Win rate: {_rate(t['wins'], settled)}")
+              signals.LINE, totals, signals.LINE]
+    footer = [f"🎯 Session accuracy: {_rate(t['wins'], t['wins'] + t['losses'])} ({t['wins']}W / {t['losses']}L)",
+              *session_run_lines(sess), f"🕊 {signals.BOT_NAME}"]
     total = (len(posted) + 39) // 40
     parts = []
     for part in range(total):
-        content = [html.escape(x) for x in header] + [signals.LINE] if part == 0 else []
-        content += [f"📊 PART {part + 1}/{total}", *partial_tables(posted[part * 40:(part + 1) * 40])]
+        content = [html.escape(x) for x in header] if part == 0 else []
+        if total > 1:
+            content.append(f"📊 PART {part + 1}/{total}")
+        content += partial_tables(posted[part * 40:(part + 1) * 40])
         if part == total - 1:
-            content += [signals.LINE,
-                        f"🎯 Session accuracy: {_rate(t['wins'], settled)} ({t['wins']}W / {t['losses']}L)",
-                        *[html.escape(x) for x in session_run_lines(sess)]]
+            content += [html.escape(x) for x in footer]
         parts.append("\n".join(content))
     return parts
+
+
+def format_partial_report_parts(sess: dict) -> list[str]:
+    return _table_report_parts(sess, "PARTIAL REPORT")
 
 
 def format_partial_report(sess: dict) -> str:
     return "\n\n".join(format_partial_report_parts(sess))
 
 
+def format_report_parts(sess: dict) -> list[str]:
+    return _table_report_parts(sess, "SESSION REPORT")
+
+
 def format_report(sess: dict) -> str:
-    t = tally(sess)
-    ents = sorted(datetime.fromisoformat(i["entry"]) for i in sess["items"])
-    window = (sess.get("meta") or {}).get("window") or (
-        f"{signals.feed_to_display(ents[0]).strftime('%H:%M')} - "
-        f"{signals.feed_to_display(ents[-1] + timedelta(minutes=1)).strftime('%H:%M')}")
-    settled = t["wins"] + t["losses"]
-    head = f"Total: {t['total']} | Wins: {t['wins']} | Losses: {t['losses']}"
-    if t["avoids"]:
-        head += f" | Avoid: {t['avoids']}"
-    if t["ties"]:
-        head += f" | Dojis: {t['ties']}"
-    if t["nodata"]:
-        head += f" | No result: {t['nodata']}"
-    lines = [f"▬▬ {signals.BOT_NAME.upper()} SESSION REPORT ▬▬", signals.LINE,
-             f"📅 - {signals.feed_to_display(ents[0]).strftime('%Y-%m-%d')}",
-             f"⏱ {window} {signals.tz_label()}", signals.LINE, head]
-    if t["mtg"]:
-        lines.append(f"🎯 Win rate: {_rate(t['wins'], settled)} incl. MTG 1 · {_rate(t['direct'], settled)} direct")
-        lines.append(f"✅ Direct wins {t['direct']} · ✅¹ MTG 1 wins {t['mtg']}")
-    else:
-        lines.append(f"🎯 Win rate: {_rate(t['wins'], settled)}")
-    if t["skipped"]:
-        lines.append(f"⏭ Skipped (not posted): {t['skipped']}")
-    lines.append(signals.LINE)
-    icons = signals.ICONS
-    for i in sess["items"]:
-        if i["status"] != "sent":
-            continue
-        tm = signals.feed_to_display(datetime.fromisoformat(i["entry"])).strftime("%H:%M")
-        result = i.get("result") or "NO DATA"
-        icon = "⚠️ AVOID" if is_ignored(i) and result == "LOSS" else icons.get(result, "❓")
-        lines.append(f"❐ M1 {i['name'].upper()} - {tm} - {i['side']}  {icon}")
-    lines += [signals.LINE, f"🎯 Session accuracy: {_rate(t['wins'], settled)} ({t['wins']}W / {t['losses']}L)",
-              *session_run_lines(sess),
-              f"🕊 {signals.BOT_NAME}"]
-    return "\n".join(lines)
+    return "\n\n".join(format_report_parts(sess))
 
 
 def format_message(it: dict, sess: dict | None = None) -> str:
