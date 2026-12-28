@@ -1,6 +1,7 @@
 """Live broadcasting: signals posted time by time to a connected channel (no Telegram code here)."""
 
 import json
+import html
 import os
 import re
 from datetime import datetime, timedelta
@@ -154,6 +155,7 @@ def append_signals(sid: int, sigs: list) -> list[int]:
         items.append(dict(pair=s.pair, name=s.name or s.pair, side=s.side, entry=s.entry,
                           broker=s.broker, payout=s.payout, strategy=s.strategy,
                           ta_votes=s.ta_votes, model_score=s.model_score,
+                          filter_rate=getattr(s, "filter_rate", 0.0),
                           post_at=(datetime.fromisoformat(s.entry) - timedelta(seconds=LEAD_SECONDS)).isoformat(),
                           status="pending", result=None))
     _save(db)
@@ -345,22 +347,38 @@ def partial_pair_name(item: dict) -> str:
     return f"{base} ({'OTC' if otc else 'LIVE'})"
 
 
+def partial_tables(items: list) -> list[str]:
+    """OTC and real-market tables, laid out like the future signal list report (HTML)."""
+    models = {"time": "TOD", "trend": "TRND", "reversal": "TRREV", "pullback": "PBACK", "breakout": "BRKRT",
+              "pulse": "PULSE", "advance": "ADV", "deep": "DEEP", "autoheat": "HEAT"}
+    out = []
+    for title, otc in (("OTC MARKETS", True), ("REAL MARKETS", False)):
+        group = [i for i in items if str(i.get("pair", "")).lower().endswith("_otc") == otc]
+        if not group:
+            continue
+        table = [f"{'PAIR':<13} {'PAY%':>4} {'MOD':<4} {'TIME':>5} {'SIDE':<4} {'RES':<3}"]
+        for i in group:
+            tm = signals.feed_to_display(datetime.fromisoformat(i["entry"])).strftime("%H:%M")
+            pair = str(i.get("name") or i.get("pair", "")).upper().replace(" (OTC)", " OTC")[:13]
+            strategy = str(i.get("strategy") or "")
+            model = models.get(strategy, strategy[:5].upper())
+            result = i.get("result") or "PENDING"
+            icon = "DOJI" if result in ("DOJI", "TIE", "LOSS_TIE") else signals.ICONS.get(result, "❓")
+            payout = f"{float(i.get('payout') or 0):.0f}%"
+            if is_ignored(i):
+                payout, icon = "⚠️" + payout, icon + "⚠️"
+            table.append(f"{pair:<13} {payout:>5} {model:<4} {tm:>5} "
+                         f"{str(i['side']).upper():<4} {icon:<3}")
+        out += [f"⚡ {title} ⚡", signals.LINE, "<pre>" + html.escape("\n".join(table)) + "</pre>",
+                signals.LINE, signals.LINE]
+    return out
+
+
 def format_partial_report_parts(sess: dict) -> list[str]:
     """Split posted signals into chronological parts of at most 40."""
     posted = sorted((i for i in sess["items"] if i["status"] == "sent"),
                     key=lambda i: datetime.fromisoformat(i["entry"]))
-    lines = []
-    for item in posted:
-        entry = signals.feed_to_display(datetime.fromisoformat(item["entry"])).strftime("%H:%M")
-        result = item.get("result") or "PENDING"
-        if result in ("DOJI", "TIE", "LOSS_TIE"):
-            label = "DOJI"
-        elif is_ignored(item) and result == "LOSS":
-            label = "⚠️ AVOID"
-        else:
-            label = signals.ICONS.get(result, "❓")
-        lines.append(f"☐ M1 {partial_pair_name(item)} - {entry} - {item['side'].upper()}  {label}")
-    if not lines:
+    if not posted:
         return ["No signals posted yet."]
     t = tally(sess)
     settled = t["wins"] + t["losses"]
@@ -386,15 +404,15 @@ def format_partial_report_parts(sess: dict) -> list[str]:
                    f"✅ Direct wins {t['direct']} · ✅¹ MTG 1 wins {t['mtg']}"]
     else:
         header.append(f"🎯 Win rate: {_rate(t['wins'], settled)}")
-    total = (len(lines) + 39) // 40
+    total = (len(posted) + 39) // 40
     parts = []
     for part in range(total):
-        content = header + [signals.LINE] if part == 0 else []
-        content += [f"📊 PART {part + 1}/{total}", *lines[part * 40:(part + 1) * 40]]
+        content = [html.escape(x) for x in header] + [signals.LINE] if part == 0 else []
+        content += [f"📊 PART {part + 1}/{total}", *partial_tables(posted[part * 40:(part + 1) * 40])]
         if part == total - 1:
             content += [signals.LINE,
                         f"🎯 Session accuracy: {_rate(t['wins'], settled)} ({t['wins']}W / {t['losses']}L)",
-                        *session_run_lines(sess)]
+                        *[html.escape(x) for x in session_run_lines(sess)]]
         parts.append("\n".join(content))
     return parts
 

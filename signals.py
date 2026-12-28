@@ -1702,17 +1702,15 @@ def format_summary(meta: dict | None, sigs: list[Signal], extra_lines: tuple | l
     def section(title, items):
         if not items:
             return
-        table = [f"{'PAIR':<13} {'PAY%':>4} {'MOD':<4} {'F':>2} {'AG':>4} {'TIME':>5} {'SIDE':<4} {'RES':<3}"]
+        table = [f"{'PAIR':<13} {'PAY%':>4} {'MOD':<4} {'TIME':>5} {'SIDE':<4} {'RES':<3}"]
         for sg in sorted(items, key=lambda x: x.entry):
             t = feed_to_display(datetime.fromisoformat(sg.entry)).strftime("%H:%M")
             pair_label = (sg.name or sg.pair).upper().replace(" (OTC)", " OTC")[:13]
             model = {"time": "TOD", "trend": "TRND", "reversal": "TRREV", "pullback": "PBACK", "breakout": "BRKRT", "pulse": "PULSE"}.get(sg.strategy, sg.strategy[:5].upper())
-            filter_text = f"{sg.filter_rate * 100:.0f}" if sg.filter_rate else "-"
-            agreement = f"{sg.ta_votes}/3" if sg.ta_votes else "-"
             low_otc_payout = is_avoided(sg)
             result = ICONS.get(sg.result, "❓") + ("⚠️" if low_otc_payout else "")
             payout_label = f"⚠️{sg.payout:.0f}%" if low_otc_payout else f"{sg.payout:.0f}%"
-            table.append(f"{pair_label:<13} {payout_label:>5} {model:<4} {filter_text:>2} {agreement:>4} {t:>5} {sg.side:<4} {result:<3}")
+            table.append(f"{pair_label:<13} {payout_label:>5} {model:<4} {t:>5} {sg.side:<4} {result:<3}")
         lines.extend([f"⚡ {title} ⚡", LINE, "<pre>" + html.escape("\n".join(table)) + "</pre>", LINE])
         lines.append(LINE)
 
