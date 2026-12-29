@@ -446,11 +446,14 @@ def format_message(it: dict, sess: dict | None = None) -> str:
                           f"BROKER   {_broker_name(it)}", "Payout below 80%", signals.LINE, f"🕊 {signals.BOT_NAME}"])
     lines = ["👑 FALCON EYE SIGNAL", f"╔════════════════════════════╗",
              f"║  {icon}  {side}  {action}  ║", f"╚════════════════════════════╝",
-             "📥 ENTER ON NEXT CANDLE · 1-STEP MTG", signals.LINE,
+             ("📥 ENTER AT THE TIME BELOW · 1-STEP MTG" if it.get("advance_scan") or it.get("deep_scan")
+              or it.get("auto_heat_scan") else "📥 ENTER ON NEXT CANDLE · 1-STEP MTG"), signals.LINE,
              f"ASSET    {it['name'].upper()}", f"PAYOUT   {float(it.get('payout') or 0):.0f}%",
              f"ENTRY    {entry.strftime('%I:%M %p')} ({signals.tz_label()})",
              "EXPIRY   1 MIN · 60 SEC COUNTDOWN",
              f"BROKER   {_broker_name(it)}"]
+    if it.get("buy_pct") is not None:
+        lines.append(f"PRESSURE 🟢 Buyers {it['buy_pct']}% · 🔴 Sellers {100 - it['buy_pct']}%")
     if it.get("setup") and not (it.get("advance_scan") or it.get("deep_scan")):
         lines.append(f"SETUP    {it['setup']}")
         if it.get("flipped"):

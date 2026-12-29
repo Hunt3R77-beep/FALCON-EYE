@@ -1533,11 +1533,20 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:
             # Keep the already scheduled direction if the latest feed check fails.
             log.exception("Pulse Supertrend refresh failed before live post for session %s signal %s", sid, idx)
-    if it.get("confirm_pressure") and await pressure_blocks(context, it):
-        live.set_status(sid, idx, "cancelled")       # scanning carries on for the next slot
-        await live_scan_progress(context.bot, sid, 100,
-                                 f"{it['name']} skipped: pressure did not allow it. Scanning again.")
-        return
+    if it.get("confirm_pressure"):
+        side, buyers, report = await pressure_check(context, it)
+        log.info("Pressure check session %s signal %s %s: %s", sid, idx, it["pair"], report)
+        if side is None:
+            live.set_status(sid, idx, "cancelled")   # scanning carries on for the next slot
+        else:
+            live.update_item(sid, idx, side=side, buy_pct=buyers)
+        try:                                         # private note, so the decision can be verified
+            await context.bot.send_message(sess["user_id"], f"🔎 Pressure check · {it['name']}: {report}")
+        except Exception:
+            log.warning("Couldn't send the pressure note for session %s", sid, exc_info=True)
+        if side is None:
+            return
+        it = live.item(sid, idx)                     # post the final direction and percentages
     if live.classify_entry(it["entry"], signals.now_feed()) == "missed":
         live.set_status(sid, idx, "missed")          # too late to be useful (e.g. bot was down)
     else:
@@ -2972,7 +2981,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         for key in ("pressure", "pro_window", "entry_window", "partial_minutes"):
             state.pop(key, None)
         await show(q, "Auto Heatmap · Best tested setup · pressure check\n"
-                   "ON: a signal is skipped if candle pressure is against it before posting.\n"
+                   "ON: candle pressure against the signal flips CALL/PUT before posting.\n"
                    "OFF: the tested setup direction alone.",
                    InlineKeyboardMarkup([
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
@@ -2991,7 +3000,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         state.pop("confirmations", None)
         state.pop("partial_minutes", None)
         await show(q, "🔎 Deep Scan · Select pressure mode\n"
-                   "ON requires candle pressure to confirm the direction.\n"
+                   "ON: candle pressure against the signal flips CALL/PUT.\n"
                    "OFF uses the scan direction alone.",
                    InlineKeyboardMarkup([
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
@@ -3012,7 +3021,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         state["confirmations"] = int(parts[2])
         state.pop("pressure", None)
         await show(q, "Advance Scan · Select pressure mode\n"
-                   "ON requires candle pressure to confirm the direction.\n"
+                   "ON: candle pressure against the signal flips CALL/PUT.\n"
                    "OFF uses the scan direction alone.",
                    InlineKeyboardMarkup([
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
@@ -3668,17 +3677,39 @@ def grid_entry(next_open: datetime, gap: int) -> datetime:
     return next_open + timedelta(minutes=-next_open.minute % gap)
 
 
-async def pressure_blocks(context, it: dict) -> bool:
-    """True when pressure is against a scheduled Advance/Deep signal just before it posts."""
+async def pressure_check(context, it: dict) -> tuple[str | None, int | None, str]:
+    """(direction to post, buyer %, what was seen) for an Advance, Deep or Heatmap signal about to post.
+
+    Pressure against the signal flips CALL/PUT. A None direction means there was no data: skip it."""
+    side = str(it["side"]).upper()
     try:
         frame, minute = await asyncio.wait_for(candle_frame(context.application.bot_data["session"],
-                                                            it.get("broker", "quotex"), it["pair"]), 4)
-        pressure = None if frame is None else timed_pressure(frame, minute)
+                                                            it.get("broker", "quotex"), it["pair"]), 8)
+        if frame is None:
+            return None, None, "no candle data came back, so pressure could not be checked → skipped"
+        seen, pressure, buyers = [], None, None
+        for stamp, name in ((minute, "running"), (minute - pd.Timedelta(minutes=1), "closed")):
+            if stamp not in frame.index:
+                seen.append(f"{name} candle missing")
+                continue
+            candle = frame.loc[[stamp]].iloc[-1]
+            value = candle_pressure(candle)
+            span = float(candle["high"] - candle["low"])
+            share = round(100 * float(candle["close"] - candle["low"]) / span) if span > 0 else 50
+            buyers = share if buyers is None or value != "NEUTRAL" else buyers
+            seen.append(f"{name} {stamp:%H:%M} {value}")
+            if value != "NEUTRAL":
+                pressure = value
+                break
     except Exception as exc:
         log.warning("Pressure check failed for %s: %r", it["pair"], exc)
-        return True                              # pressure was asked for and can't be confirmed
-    log.info("Scheduled signal %s %s: pressure %s", it["pair"], it["side"], pressure)
-    return pressure is not None and pressure != it["side"].upper()
+        return None, None, f"pressure check failed ({type(exc).__name__}) → skipped"
+    if not seen or all("missing" in x for x in seen):
+        return None, None, "the feed has no recent candle → skipped"
+    final = pressure or side
+    outcome = f"flipped to {final}" if final != side else f"stays {side}"
+    return final, buyers, (f"signal {side}; {', '.join(seen)}; buyers {buyers}% / sellers {100 - buyers}% "
+                           f"→ {outcome}")
 
 
 async def timed_live_scan(context, sid, meta):
