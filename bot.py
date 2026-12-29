@@ -2621,13 +2621,11 @@ def pressure_on(meta) -> bool:
 
 
 def pressure_label(meta) -> str:
-    if meta.get("scan_mode") == "autoheat":
-        return "Pressure: automatic"
     return f"Pressure {'ON' if pressure_on(meta) else 'OFF'}"
 
 
 def window_label(meta) -> str:
-    return f" · {meta.get('pro_window', 6)} min entry window" if meta.get("scan_mode") == "pro" else ""
+    return f" · {entry_gap(meta)} min entry window"
 
 
 async def show_live_pair_options(q, state):
@@ -2852,6 +2850,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             sid = running[0]["id"]
             await show(q, f"📡 Your Live Session #{sid} is running.", InlineKeyboardMarkup([
                 [btn("⏹ Stop Live", f"livestop:{sid}", "danger")],
+                [btn("📤 Send Partial", f"livepartial:{sid}", "success")],
                 [btn("🔒 Back", "lsess:locked", "primary")]]))
             return
         await show(q, "📡 LIVE SESSION · Select broker", InlineKeyboardMarkup([
@@ -2899,11 +2898,14 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         state.pop("heat_data", None)
         await show_live_strategies(q)
     elif action == "bestheat" and "min_payout" in state:
-        state.update(scan_mode="autoheat", pair_mode="heat_auto", pressure=False)
-        state.pop("partial_minutes", None)
-        await show(q, "Auto Heatmap · Best tested setup\nPressure is selected automatically.\nSelect partial report interval",
+        state.update(scan_mode="autoheat", pair_mode="heat_auto")
+        for key in ("pressure", "pro_window", "entry_window", "partial_minutes"):
+            state.pop(key, None)
+        await show(q, "Auto Heatmap · Best tested setup · pressure check\n"
+                   "ON: a signal is skipped if candle pressure is against it before posting.\n"
+                   "OFF: the tested setup direction alone.",
                    InlineKeyboardMarkup([
-            [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
+            [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
             [btn("Back", "lsess:auto", "danger")]]))
     elif action == "auto" and "min_payout" in state:
         if state.get("pair_mode") != "heat_auto" and state.get("scan_pairs") == []:
@@ -2913,6 +2915,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif action == "deep" and "min_payout" in state:
         state.pop("pair_mode", None)
         state.update(scan_mode="deep")
+        state.pop("entry_window", None)
         state.pop("pressure", None)
         state.pop("pro_window", None)
         state.pop("confirmations", None)
@@ -2926,6 +2929,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif action == "advance" and "min_payout" in state:
         state.pop("pair_mode", None)
         state.update(scan_mode="advance")
+        state.pop("entry_window", None)
         state.pop("pressure", None)
         state.pop("pro_window", None)
         state.pop("confirmations", None)
@@ -2949,16 +2953,18 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         state.pop("pressure", None)
         await show(q, "Pro Scan · entry window\nA signal's entry must start within this window.",
                    InlineKeyboardMarkup([
-            [btn("3 min", "lsess:win:3", "success"), btn("6 min", "lsess:win:6", "primary")],
+            [btn(f"{n} min", f"lsess:win:{n}", "primary") for n in (3, 4, 5, 6)],
             [btn("Back", "lsess:auto", "danger")]]))
     elif (action == "ai" and "min_payout" in state) or (action == "win" and state.get("scan_mode") == "pro"):
         if action == "ai":
             state["scan_mode"] = "fast"
             state.pop("pair_mode", None)
             state.pop("pro_window", None)
+            state.pop("entry_window", None)
             state.pop("pressure", None)
         else:
             state["pro_window"] = int(parts[2])
+            state.pop("entry_window", None)
         await show(q, f"{scan_name(state)} · pressure check\n"
                    "ON: running-candle pressure can change the direction before posting.\n"
                    "OFF: Trend/Time keep their direction; Pulse follows the Supertrend line.",
@@ -2980,20 +2986,25 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         await show(q, "Select message mode for signals and results", InlineKeyboardMarkup([
             [btn("🖼 Chart image", "lsess:msg:chart", "primary"), btn("📝 Text only", "lsess:msg:text", "primary")],
             [btn("Back", "lsess:auto", "danger")]]))
-    elif action in ("msg", "mtgp") and "partial_minutes" in state and (action == "msg" or "message_mode" in state):
+    elif action in ("msg", "mtgp", "gap") and "partial_minutes" in state and (action == "msg" or "message_mode" in state):
         if action == "msg":
             state["message_mode"] = parts[2]
+        elif action == "gap":
+            state["entry_window"] = int(parts[2])
         else:
             state["mtg_check"] = parts[2] == "on"
         mode_label = "Chart image" if state["message_mode"] == "chart" else "Text only"
         mtg_on = state.get("mtg_check", False)
+        window_row = [[
+            btn(f"{n} min{' ✅' if entry_gap(state) == n else ''}", f"lsess:gap:{n}",
+                "success" if entry_gap(state) == n else "primary") for n in (3, 4, 5, 6)]]
         await show(q, f"📡 {scan_name(state)} · {state['broker']} · {live_market_label(state)}\n"
                    f"{pressure_label(state)}{window_label(state)}\n"
                    f"Partial report every {state['partial_minutes']} minutes.\n"
                    f"Signals and results: {mode_label}\n"
                    f"Money management: {pnl.system_label(pnl.account(user.id))}\n"
                    f"MTG pressure check: {'ON' if mtg_on else 'OFF'}",
-                   InlineKeyboardMarkup([[btn(f"🔄 MTG Pressure Check: {'ON ✅' if mtg_on else 'OFF'}",
+                   InlineKeyboardMarkup([*window_row, [btn(f"🔄 MTG Pressure Check: {'ON ✅' if mtg_on else 'OFF'}",
                                               f"lsess:mtgp:{'off' if mtg_on else 'on'}",
                                               "success" if mtg_on else "primary")],
                                          [btn("💰 Money Management", "mm:menu:confirm", "primary")],
@@ -3026,6 +3037,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         state.clear()
         await show(q, f"📡 Live Session #{sid} connected\n\n🔎 Scanner starting…\n░░░░░░░░░░ 0%",
                    InlineKeyboardMarkup([[btn("⏹ Stop Live", f"livestop:{sid}", "danger")],
+                                         [btn("📤 Send Partial", f"livepartial:{sid}", "success")],
                                          [btn("🔒 Back to Home", "lsess:locked", "primary")]]))
     elif action == "locked":
         await q.answer("Stop the live session to unlock Back.", show_alert=True)
@@ -3048,6 +3060,7 @@ async def live_scan_progress(bot, sid, percent, detail):
         await bot.edit_message_text(chat_id=meta["progress_chat"], message_id=meta["progress_message"],
             text=text, reply_markup=InlineKeyboardMarkup([
                 [btn("⏹ Stop Live", f"livestop:{sid}", "danger")],
+                [btn("📤 Send Partial", f"livepartial:{sid}", "success")],
                 [btn("🔒 Back to Home", "lsess:locked", "primary")]]))
     except BadRequest as exc:
         if "not modified" not in str(exc).lower():
@@ -3243,10 +3256,10 @@ async def queue_best_setup(context, sid, pool, pulse_pair: str | None = None,
     earliest = next_entry_minute(signals.now_feed() + timedelta(seconds=POST_LEAD + 10 - STRONG_MIN_NOTICE))
     taken = [datetime.fromisoformat(i["entry"]) for i in sess["items"] if i["status"] in ("sent", "pending")]
     if taken:
-        earliest = max(earliest, max(taken) + timedelta(minutes=LIVE_GAP_MINUTES))
+        earliest = max(earliest, max(taken) + timedelta(minutes=1))
     open_pairs = {i["pair"] for i in awaiting_result(sess)}
     everything = [c for candidates in pool.values() for c in candidates if c.pair not in open_pairs]
-    minutes = [earliest + timedelta(minutes=step) for step in range(horizon)]
+    minutes = [grid_entry(earliest, entry_gap(sess["meta"]))]     # only the next slot on the pattern
     choices = [(e, r) for e in minutes for r in rank_setups(everything, e) if r[0][0] == 1]
     if pulse_pair and not open_pairs:            # fallback, only after every Trend/Time choice
         choices += [(e, r) for e in minutes for r in rank_setups(pool.get(pulse_pair, []), e) if r[0][0] == 0]
@@ -3422,7 +3435,7 @@ async def _auto_live_scan(context, sid) -> None:
         await timed_live_scan(context, sid, meta)
         return
     pro = scan_name(meta) == "Pro Scan"         # measured history only: no Pulse
-    horizon = meta.get("pro_window", 6) if pro else LIVE_HORIZON_MINUTES   # Pro: 3 or 6, Fast: 3
+    horizon = entry_gap(meta)
     session = context.application.bot_data["session"]
     try:
         markets_now = await feed.get_open_markets(session, broker)
@@ -3477,8 +3490,9 @@ def evaluate_heat_candidate(broker, pair, frame, minute, results):
 async def best_heat_live_scan(context, sid, meta):
     global _heat_results_cache
     now = signals.now_feed()
-    entry = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
-    if (entry - now).total_seconds() < 48:
+    next_open = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    entry = grid_entry(next_open, entry_gap(meta))
+    if (next_open - now).total_seconds() < 48:
         return
     session = context.application.bot_data["session"]
     broker = meta["broker"]
@@ -3504,7 +3518,7 @@ async def best_heat_live_scan(context, sid, meta):
     cursor = meta.get("cursor", 0) % len(pairs)
     candidates = []
     for _ in range(len(pairs)):
-        remaining = (entry - signals.now_feed()).total_seconds() - 43
+        remaining = (next_open - signals.now_feed()).total_seconds() - 43
         if remaining < 1:
             break
         current = live.get(sid)
@@ -3518,7 +3532,7 @@ async def best_heat_live_scan(context, sid, meta):
                                                    timeout=min(3, remaining))
             if frame is None or frame.empty or frame.index[-1] < minute - pd.Timedelta(minutes=1):
                 continue
-            remaining = (entry - signals.now_feed()).total_seconds() - 40
+            remaining = (next_open - signals.now_feed()).total_seconds() - 40
             if remaining < 1:
                 break
             match = await asyncio.wait_for(asyncio.to_thread(
@@ -3529,7 +3543,7 @@ async def best_heat_live_scan(context, sid, meta):
                 candidates.append((strength, market, side, setting))
         except Exception as exc:
             log.debug("Auto Heatmap skipped %s: %r", market["symbol"], exc)
-    if not candidates or (entry - signals.now_feed()).total_seconds() < 40:
+    if not candidates or (next_open - signals.now_feed()).total_seconds() < 40:
         return
     current = live.get(sid)
     if not current or current["meta"].get("stopped") or has_queued_signal(current) or awaiting_result(current):
@@ -3538,10 +3552,13 @@ async def best_heat_live_scan(context, sid, meta):
     signal = signals.Signal(market["symbol"], entry.isoformat(), side, name=signals.pretty_name(market),
                             broker=broker, payout=signals._payout(market), strategy="autoheat")
     for idx in live.append_signals(sid, [signal]):
-        live.update_item(sid, idx, auto_heat_scan=True, tested_setting=setting,
-                         post_at=signals.now_feed().isoformat())
+        wait = bool(meta.get("pressure"))
+        live.update_item(sid, idx, auto_heat_scan=True, tested_setting=setting, confirm_pressure=wait,
+                         post_at=(entry - timedelta(seconds=TIMED_POST_LEAD) if wait
+                                  else signals.now_feed()).isoformat())
         schedule_live(context.application, sid, idx)
-        await live_scan_progress(context.bot, sid, 100, "Auto Heatmap signal queued. Waiting for its result.")
+        await live_scan_progress(context.bot, sid, 100, f"Next signal queued for {signals.feed_to_display(entry):%H:%M}. "
+                                 + ("Pressure is checked before it posts." if wait else "Waiting for its result."))
 
 
 def timed_pair_progress(bot, sid, pair, number, total):
@@ -3567,9 +3584,14 @@ TIMED_GAP_MINUTES = max(1, int(os.getenv("LIVE_TIMED_GAP_MINUTES", "3")))   # en
 TIMED_POST_LEAD = 45        # with pressure ON: check and post this many seconds before entry
 
 
-def grid_entry(next_open: datetime) -> datetime:
-    """First entry time on the gap pattern at or after the next candle."""
-    return next_open + timedelta(minutes=-next_open.minute % TIMED_GAP_MINUTES)
+def entry_gap(meta: dict) -> int:
+    """The session's entry window in minutes (3, 4, 5 or 6)."""
+    return int(meta.get("entry_window") or meta.get("pro_window") or TIMED_GAP_MINUTES)
+
+
+def grid_entry(next_open: datetime, gap: int) -> datetime:
+    """First entry time on the gap pattern (:00, :00+gap ...) at or after the given candle."""
+    return next_open + timedelta(minutes=-next_open.minute % gap)
 
 
 async def pressure_blocks(context, it: dict) -> bool:
@@ -3590,7 +3612,7 @@ async def timed_live_scan(context, sid, meta):
     deep = meta.get("scan_mode") == "deep"
     now = signals.now_feed()
     next_open = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
-    entry = grid_entry(next_open)
+    entry = grid_entry(next_open, entry_gap(meta))
     if (next_open - now).total_seconds() < 48:
         return
     session = context.application.bot_data["session"]
@@ -3652,6 +3674,48 @@ async def timed_live_scan(context, sid, meta):
             return
 
 
+async def send_partial_report(bot, sess: dict) -> int:
+    """Post the partial report to the channel (and results group). Returns how many sends failed."""
+    chunks = live.format_partial_report_parts(sess)
+    user_line = html.escape(report_user_line(sess["user_id"]))
+    targets = [sess["channel_id"]] + ([AUTO_RESULTS_GROUP_ID] if AUTO_RESULTS_GROUP_ID is not None else [])
+    failed = 0
+    for destination in targets:
+        for chunk in chunks:
+            try:
+                await bot.send_message(destination, user_line + "\n" + chunk, parse_mode="HTML")
+            except Exception:
+                failed += 1
+                log.exception("Partial live report delivery failed for session %s", sess["id"])
+    return failed
+
+
+_manual_partial_last: dict[int, float] = {}
+
+
+async def manual_partial(bot, chat_id: int, user_id: int, sid: int) -> None:
+    """The owner tapped Send Partial. The automatic timer is left as it is."""
+    sess = live.get(sid)
+    if not sess or sess["user_id"] != user_id:
+        note = "Session not found."
+    elif (sess.get("meta") or {}).get("stopped"):
+        note = "This session has already stopped."
+    elif not any(item["status"] == "sent" for item in sess["items"]):
+        note = "No signals have been posted yet, so there is nothing to report."
+    elif time.monotonic() - _manual_partial_last.get(sid, -100) < 10:
+        note = "A partial report was just sent. Wait a few seconds before sending another."
+    else:
+        _manual_partial_last[sid] = time.monotonic()
+        try:
+            failed = await send_partial_report(bot, sess)
+            note = ("📤 Partial report sent." if not failed else
+                    "The partial report could not be fully delivered. Check the bot's channel permission.")
+        except Exception:
+            log.exception("Manual partial report failed for session %s", sid)
+            note = "The partial report failed. Please try again."
+    await bot.send_message(chat_id, note)
+
+
 async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     for sess in live.active_sessions():
         meta = sess.get("meta") or {}
@@ -3661,16 +3725,7 @@ async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         if (now - datetime.fromisoformat(meta["last_partial"])).total_seconds() < meta["partial_minutes"] * 60:
             continue
         try:
-            chunks = live.format_partial_report_parts(sess)
-            destinations = [(sess["channel_id"], html.escape(report_user_line(sess["user_id"])) + "\n" + chunk) for chunk in chunks]
-            if AUTO_RESULTS_GROUP_ID is not None:
-                destinations.extend((AUTO_RESULTS_GROUP_ID,
-                    html.escape(report_user_line(sess["user_id"])) + "\n" + chunk) for chunk in chunks)
-            for destination, message in destinations:
-                try:
-                    await context.bot.send_message(destination, message, parse_mode="HTML")
-                except Exception:
-                    log.exception("Partial live report delivery failed for session %s", sess["id"])
+            await send_partial_report(context.bot, sess)
             live.update_session_meta(sess["id"], last_partial=now.isoformat())
         except Exception:
             log.exception("Partial live report failed for session %s", sess["id"])
@@ -3960,6 +4015,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await show(q, f"📡 A live session is already running ({n} signals pending).\n"
                           "Stop it before starting another.",
                        InlineKeyboardMarkup([[btn("⏹ Stop Live", f"livestop:{running[0]['id']}", "danger")],
+                                             [btn("📤 Send Partial", f"livepartial:{running[0]['id']}", "success")],
                                              [btn("🔒 Back", "lsess:locked", "primary")]]))
         else:
             live_wait.add(chat_id)
@@ -4019,7 +4075,10 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                           f"First post at {first.strftime('%H:%M:%S')} {signals.tz_label()}.\n"
                           "Each signal's result and a final session report are posted automatically.",
                        InlineKeyboardMarkup([[btn("⏹ Stop Live", f"livestop:{sid}", "danger")],
+                                             [btn("📤 Send Partial", f"livepartial:{sid}", "success")],
                                              [btn("🔒 Back to Home", "lsess:locked", "primary")]]))
+    elif data.startswith("livepartial:"):
+        await manual_partial(context.bot, chat_id, user.id, int(data.split(":")[1]))
     elif data.startswith("livestop:"):
         sid = int(data.split(":")[1])
         sess = live.get(sid)
@@ -4725,7 +4784,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(button, pattern=r"^adm:heat:(quotex|pocket_option):\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(
         mm_button, pattern=r"^mm:(menu|set:(falcon|martingale|fibonacci|dalembert|kelly|masaniello)|masa:(trades|wins|bank):(up|down)):(live|future|confirm)$"))
-    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|auto|bestheat|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|6)|report:(15|30|60)|msg:(chart|text)|mtgp:(on|off)|go)$"))
+    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|auto|bestheat|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|4|5|6)|gap:(3|4|5|6)|report:(15|30|60)|msg:(chart|text)|mtgp:(on|off)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
