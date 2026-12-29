@@ -335,12 +335,19 @@ STEP_MARKET_MARKUP = InlineKeyboardMarkup([
     [btn("Both (OTC + Real)", "fm:both", "primary")],
     [btn("Back", "payoutback", "danger")],
 ])
-ASSET_MARKUP = InlineKeyboardMarkup([
-    [btn("Currencies", "asset:currencies", "primary"), btn("Crypto", "asset:crypto", "primary")],
-    [btn("Commodities", "asset:commodities", "primary"), btn("Stocks", "asset:stocks", "primary")],
-    [btn("Indices", "asset:indices", "primary"), btn("All Assets", "asset:all", "success")],
-    [btn("Back to Market", "assetback", "danger")],
-])
+def asset_markup(chosen=()):
+    """Future Signals category picker: tick one or more, then Continue."""
+    def tick(key, name):
+        return btn(("✅ " if key in chosen else "") + name, f"asel:{key}", "success" if key in chosen else "primary")
+    rows = [[tick("currencies", "Currencies"), tick("crypto", "Crypto")],
+            [tick("commodities", "Commodities"), tick("stocks", "Stocks")],
+            [tick("indices", "Indices"), btn("All Assets", "asset:all", "success")]]
+    if chosen:
+        rows.append([btn(f"Continue ({len(chosen)} selected) ▶️", "asset:sel", "success")])
+    rows.append([btn("Back to Market", "assetback", "danger")])
+    return InlineKeyboardMarkup(rows)
+
+
 STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
     [btn("🤖 Auto AI · All Strategies", "strat:auto", "success")],
     [btn("🕒 Time of Day", "strat:time", "primary"), btn("📈 Trend", "strat:trend", "primary")],
@@ -2694,14 +2701,21 @@ async def show_live_categories(q, context, state):
     except Exception:
         log.warning("Could not count pairs for the live categories", exc_info=True)
 
+    chosen = state.get("cats", ())
+
     def button(key, name, color):
-        return btn(name if counts is None else f"{name} ({counts[key]})", f"lsess:cat:{key}", color)
+        label = name if counts is None else f"{name} ({counts[key]})"
+        if key in chosen:
+            label, color = "✅ " + label, "success"
+        return btn(label, f"lsess:cat:{key}", color)
 
     buttons = [button(key, name, "primary") for key, name in LIVE_CATEGORIES] + [button("all", "All Assets", "success")]
     rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    if chosen:
+        rows.append([btn(f"Continue ({len(chosen)} selected) ▶️", "lsess:catgo", "success")])
     rows.append([btn("Back", "lsess:payout", "danger")])
     broker = "Pocket Option" if state["broker"] == "pocket_option" else "Quotex"
-    await show(q, f"{broker} · Select pair category", InlineKeyboardMarkup(rows))
+    await show(q, f"{broker} · Select one or more pair categories", InlineKeyboardMarkup(rows))
 
 
 async def show_live_strategies(q):
@@ -2926,20 +2940,30 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         state.pop("heat_snapshot", None)
         state.pop("heat_data", None)
         state.pop("asset", None)
+        state.pop("cats", None)
         await show_live_categories(q, context, state)
-    elif action in ("category", "cat") and "min_payout" in state:
+    elif action in ("category", "cat", "catgo") and "min_payout" in state:
         if action == "category":
             await show_live_categories(q, context, state)
+        elif action == "cat" and parts[2] != "all":          # tick or untick one category
+            state["cats"] = set(state.get("cats", ())) ^ {parts[2]}
+            await show_live_categories(q, context, state)
         else:
-            chosen = dict(state, asset=parts[2])
+            if action == "cat":
+                asset, state["cats"] = "all", set()
+            else:
+                asset = ",".join(k for k, _ in LIVE_CATEGORIES if k in state.get("cats", ()))
+            if not asset:
+                await show_live_categories(q, context, state)
+                return
             try:
                 markets = await feed.get_open_markets(context.application.bot_data["session"], state["broker"])
-                if not live_market_pairs(markets, chosen):
-                    await q.message.reply_text("No open pairs in that category right now. Choose another.")
+                if not live_market_pairs(markets, dict(state, asset=asset)):
+                    await q.message.reply_text("No open pairs in that selection right now. Choose others.")
                     return
             except Exception:
                 log.warning("Could not check the live category", exc_info=True)
-            state["asset"] = parts[2]
+            state["asset"] = asset
             state.pop("scan_pairs", None)
             state.pop("heat_data", None)
             await show_live_strategies(q)
@@ -3121,7 +3145,7 @@ def live_market_label(meta):
     floor = max(80, meta.get("min_payout") or 80)
     name = {"real": "Live", "otc": "OTC"}.get(market, "OTC + Live")
     asset = meta.get("asset", "all")
-    category = "" if asset == "all" else f" · {asset.title()}"
+    category = "" if asset == "all" else " · " + " + ".join(k.title() for k in asset.split(","))
     return f"{name} · payout ≥ {floor}%{category}"
 
 
@@ -3135,7 +3159,7 @@ def live_market_pairs(markets, meta):
         otc = item["symbol"].lower().endswith("_otc")
         if (market == "otc" and not otc) or (market == "real" and otc):
             continue
-        if signals._payout(item) < floor or (asset != "all" and signals.asset_type(item) != asset):
+        if signals._payout(item) < floor or (asset != "all" and signals.asset_type(item) not in asset.split(",")):
             continue
         selected.append(item)
     return sorted(selected, key=lambda item: (-signals._payout(item), item["symbol"]))
@@ -4303,7 +4327,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif data == "strategyback":
         state = st or {}
         if state.get("selected_market"):
-            await show(q, f"{MARKET_NAME[state['selected_market']].upper()} · Select asset category:", ASSET_MARKUP)
+            await show(q, f"{MARKET_NAME[state['selected_market']].upper()} · Select one or more categories:", asset_markup((st or {}).get("cats", ())))
             return
         await show(q, GEN_HEADER + f"BROKER: {'POCKET OPTION' if state.get('broker') == 'pocket_option' else 'QUOTEX'}\n"
                    f"PAYOUT FILTER: >= {state.get('minp', MIN_PAYOUT):.0f}%\n👉 Step 3: Select Market Type:",
@@ -4321,14 +4345,24 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await q.answer("Select a broker and market first.", show_alert=True)
             return
         st["selected_market"] = market
-        await show(q, f"{MARKET_NAME[market].upper()} · Select asset category:", ASSET_MARKUP)
+        await show(q, f"{MARKET_NAME[market].upper()} · Select one or more categories:", asset_markup((st or {}).get("cats", ())))
     elif data == "assetback":
         await show(q, "Select market type:", STEP_MARKET_MARKUP)
+    elif data.startswith("asel:"):
+        key = data.split(":")[1]
+        market = (st or {}).get("selected_market")
+        if market not in MARKET_NAME or key not in signals.ASSET_TYPES:
+            await show(q, GEN_HEADER + "Session expired.\n👉 Step 1: Select Broker:", STEP1_MARKUP)
+            return
+        st["cats"] = set(st.get("cats", ())) ^ {key}
+        await show(q, f"{MARKET_NAME[market].upper()} · Select one or more categories:", asset_markup(st["cats"]))
     elif data.startswith("asset:") or data.startswith("fp:"):
         parts = data.split(":")
         asset = parts[1] if data.startswith("asset:") else "all"
         market = (st or {}).get("selected_market") if data.startswith("asset:") else parts[1]
-        if asset not in (*signals.ASSET_TYPES, "all"):
+        if asset == "sel":
+            asset = ",".join(k for k in signals.ASSET_TYPES if k in (st or {}).get("cats", ()))
+        if not asset or any(k not in (*signals.ASSET_TYPES, "all") for k in asset.split(",")):
             await q.answer("Unknown asset category", show_alert=True)
             return
         minp = float(parts[2]) if data.startswith("fp:") else (st or {}).get("minp", MIN_PAYOUT)
@@ -4346,7 +4380,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
         elig = signals.eligible_pairs(open_m, market, minp)
         if asset != "all":
-            elig = [item for item in elig if signals.asset_type(item) == asset]
+            elig = [item for item in elig if signals.asset_type(item) in asset.split(",")]
         scan_mode = (st or {}).get("scan_mode", "normal")
         flow[chat_id] = st = {"broker": broker, "market": market, "asset": asset, "selected_market": market,
                               "mode": "auto", "page": 0, "sel": set(), "minp": minp,
@@ -4836,8 +4870,8 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(button, pattern=r"^adm:heat:(quotex|pocket_option):\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(
         mm_button, pattern=r"^mm:(menu|set:(falcon|martingale|fibonacci|dalembert|kelly|masaniello)|masa:(trades|wins|bank):(up|down)):(live|future|confirm)$"))
-    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|category|cat:(currencies|crypto|commodities|stocks|indices|all)|auto|bestheat|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|4|5|6)|gap:(3|4|5|6)|report:(0|15|30|60)|msg:(chart|text)|mtgp:(on|off)|go)$"))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|livepartial:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|category|cat:(currencies|crypto|commodities|stocks|indices|all)|catgo|auto|bestheat|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|4|5|6)|gap:(3|4|5|6)|report:(0|15|30|60)|msg:(chart|text)|mtgp:(on|off)|go)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|asel:(currencies|crypto|commodities|stocks|indices)|asset:sel|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|livepartial:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
