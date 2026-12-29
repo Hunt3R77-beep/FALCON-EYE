@@ -2624,6 +2624,11 @@ def pressure_label(meta) -> str:
     return f"Pressure {'ON' if pressure_on(meta) else 'OFF'}"
 
 
+def partial_label(meta) -> str:
+    minutes = meta.get("partial_minutes")
+    return f"Partial report every {minutes} minutes." if minutes else "Automatic partial report: OFF."
+
+
 def window_label(meta) -> str:
     return f" · {entry_gap(meta)} min entry window"
 
@@ -2676,7 +2681,6 @@ async def mm_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def show_live_strategies(q):
     await show(q, "Select scan mode", InlineKeyboardMarkup([
-        [btn("💰 Money Management", "mm:menu:live", "primary")],
         [btn("🔥 Auto Heatmap", "lsess:bestheat", "success")],
         [btn("⚡ Fast Scan", "lsess:ai", "primary"), btn("💎 Pro Scan", "lsess:pro", "primary")],
         [btn("🔬 Advance Scan", "lsess:advance", "primary"), btn("🔎 Deep Scan", "lsess:deep", "primary")],
@@ -2978,6 +2982,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
                 state.get("confirmations") in (3, 4, 5) else "lsess:auto")
         await show(q, "Select partial report interval", InlineKeyboardMarkup([
             [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
+            [btn("🔕 Partial OFF", "lsess:report:0", "danger")],
             [btn("Back", back, "danger")]]))
     elif action == "report" and "pressure" in state and (
             state.get("scan_mode") != "advance" or state.get("confirmations") in (3, 4, 5)):
@@ -3000,7 +3005,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
                 "success" if entry_gap(state) == n else "primary") for n in (3, 4, 5, 6)]]
         await show(q, f"📡 {scan_name(state)} · {state['broker']} · {live_market_label(state)}\n"
                    f"{pressure_label(state)}{window_label(state)}\n"
-                   f"Partial report every {state['partial_minutes']} minutes.\n"
+                   f"{partial_label(state)}\n"
                    f"Signals and results: {mode_label}\n"
                    f"Money management: {pnl.system_label(pnl.account(user.id))}\n"
                    f"MTG pressure check: {'ON' if mtg_on else 'OFF'}",
@@ -3722,6 +3727,8 @@ async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         if not meta.get("auto_session") or meta.get("stopped"):
             continue
         now = signals.now_feed()
+        if not meta.get("partial_minutes"):
+            continue                                 # automatic partial reports are OFF
         if (now - datetime.fromisoformat(meta["last_partial"])).total_seconds() < meta["partial_minutes"] * 60:
             continue
         try:
@@ -4784,7 +4791,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(button, pattern=r"^adm:heat:(quotex|pocket_option):\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(
         mm_button, pattern=r"^mm:(menu|set:(falcon|martingale|fibonacci|dalembert|kelly|masaniello)|masa:(trades|wins|bank):(up|down)):(live|future|confirm)$"))
-    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|auto|bestheat|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|4|5|6)|gap:(3|4|5|6)|report:(15|30|60)|msg:(chart|text)|mtgp:(on|off)|go)$"))
+    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|auto|bestheat|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|4|5|6)|gap:(3|4|5|6)|report:(0|15|30|60)|msg:(chart|text)|mtgp:(on|off)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
