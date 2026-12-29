@@ -2946,11 +2946,11 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         if action == "category":
             await show_live_categories(q, context, state)
         elif action == "cat" and parts[2] != "all":          # tick or untick one category
-            state["cats"] = set(state.get("cats", ())) ^ {parts[2]}
+            state["cats"] = sorted(set(state.get("cats", ())) ^ {parts[2]})
             await show_live_categories(q, context, state)
         else:
             if action == "cat":
-                asset, state["cats"] = "all", set()
+                asset, state["cats"] = "all", []
             else:
                 asset = ",".join(k for k, _ in LIVE_CATEGORIES if k in state.get("cats", ()))
             if not asset:
@@ -4354,7 +4354,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if market not in MARKET_NAME or key not in signals.ASSET_TYPES:
             await show(q, GEN_HEADER + "Session expired.\n👉 Step 1: Select Broker:", STEP1_MARKUP)
             return
-        st["cats"] = set(st.get("cats", ())) ^ {key}
+        st["cats"] = sorted(set(st.get("cats", ())) ^ {key})
         await show(q, f"{MARKET_NAME[market].upper()} · Select one or more categories:", asset_markup(st["cats"]))
     elif data.startswith("asset:") or data.startswith("fp:"):
         parts = data.split(":")

@@ -42,7 +42,11 @@ def _load() -> dict:
 
 
 def _save(db: dict) -> None:
-    json.dump(db, open(LIVE_DB, "w"))
+    data = json.dumps(db)                     # fails here, before the file is touched
+    tmp = f"{LIVE_DB}.tmp"
+    with open(tmp, "w") as handle:
+        handle.write(data)
+    os.replace(tmp, LIVE_DB)                  # never leaves a half-written database
 
 
 def create_session(user_id: int, channel_id: int, channel_title: str, sigs: list, meta: dict | None = None) -> int:
