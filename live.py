@@ -455,7 +455,7 @@ def format_message(it: dict, sess: dict | None = None) -> str:
     if it.get("falcon_setup"):
         f = it["falcon_setup"]
         lines.append(f"SETUP    {f['strategy']} · Pressure {'ON' if f['pressure'] else 'OFF'}")
-        lines.append(f"1H TEST  {f['trades']} trades · {f['win_mtg']}% with MTG · {f['win_direct']}% direct")
+        lines.append(f"TEST     {f.get('period', '1 Hour')} · {f['trades']} trades · {f['win_mtg']}% with MTG · {f['win_direct']}% direct")
     if it.get("buy_pct") is not None:
         lines.append(f"PRESSURE 🟢 Buyers {it['buy_pct']}% · 🔴 Sellers {100 - it['buy_pct']}%")
     if it.get("setup") and not (it.get("advance_scan") or it.get("deep_scan") or it.get("micro_scan") or it.get("falcon_scan")):
