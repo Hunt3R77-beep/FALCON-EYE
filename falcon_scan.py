@@ -11,10 +11,12 @@ import pandas as pd
 import advance_scan
 import deep_scan
 import micro_scan
+import fast_scan
+import pro_scan
 
 TEST_CANDLES = 60                                                  # one hour of M1 entries
-MIN_TRADES = int(os.getenv("FALCON_MIN_TRADES", "20"))
-MIN_WIN_MTG = float(os.getenv("FALCON_MIN_WIN_MTG", "0.90"))       # direct + MTG 1
+MIN_TRADES = int(os.getenv("FALCON_MIN_TRADES", "5"))
+MIN_WIN_MTG = float(os.getenv("FALCON_MIN_WIN_MTG", "0.80"))       # direct + MTG 1
 MIN_WIN_DIRECT = float(os.getenv("FALCON_MIN_WIN_DIRECT", "0.65"))
 MIN_HALF = float(os.getenv("FALCON_MIN_HALF", "0.85"))             # must hold in both halves
 FLIP_AT = int(os.getenv("LIVE_FLIP_PRESSURE", "65")) / 100
@@ -40,6 +42,11 @@ def _pressured(side: str, candle) -> str:
     return ("PUT" if side == "CALL" else "CALL") if against >= FLIP_AT - 1e-9 else side
 
 
+def _against(side: str, trend_value) -> bool:
+    """True when the Supertrend points the other way."""
+    return (side == "CALL" and trend_value < 0) or (side == "PUT" and trend_value > 0)
+
+
 def _outcome(data: pd.DataFrame, at: int, side: str) -> str | None:
     """WIN, WIN1 or LOSS for an entry on candle `at`; None if it can't be scored (doji entry or gap)."""
     first, second = data.iloc[at], data.iloc[at + 1]
@@ -55,7 +62,8 @@ def _rate(results: list) -> float:
     return sum(r != "LOSS" for r in results) / len(results) if results else 0.0
 
 
-def evaluate(frame: pd.DataFrame | None, running: pd.Timestamp, entry, trend_of=None) -> tuple[str | None, dict]:
+def evaluate(frame: pd.DataFrame | None, running: pd.Timestamp, entry, trend_of=None,
+             trend_only: bool = False) -> tuple[str | None, dict]:
     """(side, setup) for the candle opening at `entry`, or (None, {}) when nothing is strong enough.
 
     Only candles closed before `running` are used. `trend_of(closed)` returns the Supertrend series."""
@@ -86,6 +94,8 @@ def evaluate(frame: pd.DataFrame | None, running: pd.Timestamp, entry, trend_of=
                 continue
             for pressure in (False, True):
                 used = _pressured(side, data.iloc[i]) if pressure else side
+                if trend_only and _against(used, trend.iloc[i]):
+                    continue
                 result = _outcome(data, i + lead, used)
                 if result:
                     history.setdefault((name, pressure), []).append(result)
@@ -95,6 +105,8 @@ def evaluate(frame: pd.DataFrame | None, running: pd.Timestamp, entry, trend_of=
         if not side:
             continue
         for pressure in (False, True):
+            if trend_only and _against(_pressured(side, data.iloc[-1]) if pressure else side, trend.iloc[-1]):
+                continue
             results = history.get((name, pressure), [])
             n = len(results)
             if n < MIN_TRADES:

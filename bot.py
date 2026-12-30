@@ -361,9 +361,9 @@ STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
 ])
 
 STEP2_MARKUP = InlineKeyboardMarkup([
-    [btn("Auto (All Pairs)", "fa", "success")],
+    [btn("Auto 🤖 (All Pairs)", "fa", "success")],
     [btn("⭐ Recommended Pairs", "recommended", "success")],
-    [btn("Manual Select Pairs", "fman", "primary")],
+    [btn("Manual🤑Select Pairs", "fman", "primary")],
     [btn("Back", "future", "danger")],
 ])
 PAGE = 12

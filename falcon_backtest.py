@@ -10,7 +10,7 @@ import feed
 PERIODS = {"1h": ("1 Hour", 1), "3h": ("3 Hours", 3), "6h": ("6 Hours", 6), "12h": ("12 Hours", 12),
            "1d": ("1 Day", 24), "3d": ("3 Days", 72), "5d": ("5 Days", 120), "7d": ("7 Days", 168),
            "14d": ("14 Days", 336)}
-MIN_TRADES = int(os.getenv("FALCON_MIN_TRADES", "20"))
+MIN_TRADES = int(os.getenv("FALCON_MIN_TRADES", "5"))
 
 
 def directions(data: pd.DataFrame, trend: pd.Series) -> dict:
