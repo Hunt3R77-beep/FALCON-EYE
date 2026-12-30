@@ -2787,11 +2787,6 @@ async def build_falcon_backtest(context, sid: int, meta: dict, cache: dict) -> N
         cache["built"] = time.monotonic()
         strong = sum(bool(v) for v in cache["pairs"].values())
         log.info("Falcon backtest for session %s: %s of %s pairs have a strong setup", sid, strong, len(pairs))
-        sess = live.get(sid)
-        if sess and not sess["meta"].get("stopped"):
-            await context.bot.send_message(
-                sess["user_id"], f"🦅 Falcon Eye backtest ready: {strong} of {len(pairs)} pairs have a strong setup."
-                                 + ("" if strong else " No signals until a pair passes; try a shorter period."))
     except Exception:
         log.exception("Falcon backtest build failed for session %s", sid)
         cache["built"] = time.monotonic() - FALCON_REFRESH_MINUTES * 60 + 60     # retry in a minute
@@ -3844,17 +3839,8 @@ async def timed_live_scan(context, sid, meta):
         pairs = sorted(pairs, key=lambda item: item["symbol"])
     if not pairs or (next_open - signals.now_feed()).total_seconds() < 40:
         return
-    if falcon:                  # only pairs whose backtest passed, strongest first
-        cache = ensure_falcon_backtest(context, sid, meta)
-        tables = cache["pairs"]
-        pairs = sorted((m for m in pairs if tables.get(m["symbol"])), key=lambda m: -max(
-            rows[0][0] for rows in tables[m["symbol"]].values() if rows))
-        if not pairs:
-            await live_scan_progress(context.bot, sid, 100 * cache["done"] // max(1, cache["total"]),
-                                     f"🦅 Backtesting pairs {cache['done']}/{cache['total']}" if cache["running"]
-                                     else "🦅 No pair has a strong setup right now. Testing again later.")
-            return
-    cursor = 0 if falcon else meta.get("cursor", 0) % len(pairs)
+    tables = ensure_falcon_backtest(context, sid, meta)["pairs"] if falcon else {}
+    cursor = meta.get("cursor", 0) % len(pairs)
     for _ in range(len(pairs)):
         remaining = (next_open - signals.now_feed()).total_seconds() - 40
         if remaining < 1:
@@ -3867,6 +3853,8 @@ async def timed_live_scan(context, sid, meta):
         timed_pair_progress(context.bot, sid, market["symbol"], number, len(pairs))
         cursor = (cursor + 1) % len(pairs)
         live.update_session_meta(sid, cursor=cursor)
+        if falcon and not tables.get(market["symbol"]):
+            continue                 # backtest not passed (or not finished) for this pair: next one
         try:
             frame, minute = await asyncio.wait_for(
                 candle_frame(session, broker, market["symbol"], 160 if falcon else 100), timeout=min(3, remaining))
