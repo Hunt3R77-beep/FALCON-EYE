@@ -34,7 +34,8 @@ import advance_scan  # noqa: E402
 import backup  # noqa: E402
 import backtest  # noqa: E402
 import chart  # noqa: E402
-import deep_scan  # noqa: E402
+import deep_scan
+import micro_scan  # noqa: E402
 import live  # noqa: E402
 import monitor  # noqa: E402
 import pair_heatmap  # noqa: E402
@@ -388,7 +389,7 @@ def strategy_label(mode: str) -> str:
     return {"auto": "AUTO (AI) · ALL STRATEGIES", "time": "TIME OF DAY",
             "trend": "TREND", "reversal": "TREND REVERSAL", "pullback": "TREND PULLBACK", "breakout": "BREAKOUT RETEST",
             "pulse": "PULSE", "override": "OVERRIDE", "advance": "ADVANCE SCAN",
-            "deep": "DEEP SCAN", "autoheat": "AUTO HEATMAP"}.get(mode, "AUTO (AI)")
+            "deep": "DEEP SCAN", "micro": "MICRO TREND SCAN", "autoheat": "AUTO HEATMAP"}.get(mode, "AUTO (AI)")
 
 
 def strategy_text(st: dict) -> str:
@@ -1004,7 +1005,8 @@ def strategy_day_rows(source):
             if not isinstance(sess, dict) or "items" not in sess:
                 continue
             meta = sess.get("meta") or {}
-            mode = ("Deep Scan" if meta.get("scan_mode") == "deep" else
+            mode = ("Micro Trend Scan" if meta.get("scan_mode") == "micro" else
+                    "Deep Scan" if meta.get("scan_mode") == "deep" else
                     "Advance Scan" if meta.get("scan_mode") == "advance" else
                     "Pro Scan" if meta.get("scan_mode") == "pro" else
                     "Fast Scan" if meta.get("scan_mode") == "fast" else "Manual / unknown")
@@ -1420,7 +1422,8 @@ class AdvanceNoticeExpired(Exception):
 
 
 def check_advance_notice(item):
-    if (item.get("advance_scan") or item.get("deep_scan") or item.get("auto_heat_scan")) and (
+    if (item.get("advance_scan") or item.get("deep_scan") or item.get("micro_scan")
+            or item.get("auto_heat_scan")) and (
             datetime.fromisoformat(item["entry"]) - signals.now_feed()).total_seconds() < 35:
         raise AdvanceNoticeExpired
 
@@ -1536,17 +1539,22 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if it.get("confirm_pressure"):
         side, buyers, report = await pressure_check(context, it)
         log.info("Pressure check session %s signal %s %s: %s", sid, idx, it["pair"], report)
-        if side is None:
-            live.set_status(sid, idx, "cancelled")   # scanning carries on for the next slot
-        else:
-            live.update_item(sid, idx, side=side, buy_pct=buyers)
-        try:                                         # private note, so the decision can be verified
-            await context.bot.send_message(sess["user_id"], f"🔎 Pressure check · {it['name']}: {report}")
+        try:
+            if buyers is None:                      # nothing to show members: tell the owner only
+                await context.bot.send_message(sess["user_id"], f"🔎 Pressure check · {it['name']}: {report}")
+            else:
+                original = str(it["side"]).upper()
+                result = (f"🔄 FLIPPED  {original} → {side}" if side != original
+                          else f"✅ DIRECTION  {side} (unchanged)")
+                await context.bot.send_message(
+                    sess["channel_id"],
+                    f"🔎 PRESSURE CHECK\n{signals.LINE}\nASSET    {it['name'].upper()}\n"
+                    f"🟢 Buyers {buyers}%  ·  🔴 Sellers {100 - buyers}%\n{result}\n{signals.LINE}")
         except Exception:
-            log.warning("Couldn't send the pressure note for session %s", sid, exc_info=True)
-        if side is None:
-            return
+            log.warning("Couldn't send the pressure check for session %s", sid, exc_info=True)
+        live.update_item(sid, idx, side=side, buy_pct=buyers)
         it = live.item(sid, idx)                     # post the final direction and percentages
+
     if live.classify_entry(it["entry"], signals.now_feed()) == "missed":
         live.set_status(sid, idx, "missed")          # too late to be useful (e.g. bot was down)
     else:
@@ -2628,7 +2636,7 @@ live_session_setup = {}
 
 
 def scan_name(meta) -> str:
-    return {"pro": "Pro Scan", "advance": "Advance Scan", "deep": "Deep Scan", "autoheat": "Auto Heatmap"}.get(
+    return {"pro": "Pro Scan", "advance": "Advance Scan", "deep": "Deep Scan", "micro": "Micro Trend Scan", "autoheat": "Auto Heatmap"}.get(
         meta.get("scan_mode"), "Fast Scan")
 
 
@@ -2646,6 +2654,8 @@ def partial_label(meta) -> str:
 
 
 def window_label(meta) -> str:
+    if entry_gap(meta) == 1:
+        return " · next candle entry"
     return f" · {entry_gap(meta)} min entry window"
 
 
@@ -2732,6 +2742,7 @@ async def show_live_strategies(q):
         [btn("🔥 Auto Heatmap", "lsess:bestheat", "success")],
         [btn("⚡ Fast Scan", "lsess:ai", "primary"), btn("💎 Pro Scan", "lsess:pro", "primary")],
         [btn("🔬 Advance Scan", "lsess:advance", "primary"), btn("🔎 Deep Scan", "lsess:deep", "primary")],
+        [btn("📶 Micro Trend Scan", "lsess:micro", "primary")],
         [btn("Back", "lsess:category", "danger")]]))
 
 
@@ -2981,7 +2992,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         for key in ("pressure", "pro_window", "entry_window", "partial_minutes"):
             state.pop(key, None)
         await show(q, "Auto Heatmap · Best tested setup · pressure check\n"
-                   "ON: candle pressure against the signal flips CALL/PUT before posting.\n"
+                   "ON: 65%+ pressure against the signal flips CALL/PUT before posting.\n"
                    "OFF: the tested setup direction alone.",
                    InlineKeyboardMarkup([
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
@@ -2991,16 +3002,16 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             await q.answer("Select at least one pair in the heatmap.", show_alert=True)
             return
         await show_live_strategies(q)
-    elif action == "deep" and "min_payout" in state:
+    elif action in ("deep", "micro") and "min_payout" in state:
         state.pop("pair_mode", None)
-        state.update(scan_mode="deep")
+        state.update(scan_mode=action)
         state.pop("entry_window", None)
         state.pop("pressure", None)
         state.pop("pro_window", None)
         state.pop("confirmations", None)
         state.pop("partial_minutes", None)
-        await show(q, "🔎 Deep Scan · Select pressure mode\n"
-                   "ON: candle pressure against the signal flips CALL/PUT.\n"
+        await show(q, f"{scan_name(state)} · Select pressure mode\n"
+                   "ON: 65%+ pressure against the signal flips CALL/PUT.\n"
                    "OFF uses the scan direction alone.",
                    InlineKeyboardMarkup([
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
@@ -3021,44 +3032,41 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         state["confirmations"] = int(parts[2])
         state.pop("pressure", None)
         await show(q, "Advance Scan · Select pressure mode\n"
-                   "ON: candle pressure against the signal flips CALL/PUT.\n"
+                   "ON: 65%+ pressure against the signal flips CALL/PUT.\n"
                    "OFF uses the scan direction alone.",
                    InlineKeyboardMarkup([
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
             [btn("Back", "lsess:advance", "danger")]]))
-    elif action == "pro" and "min_payout" in state:
-        state.pop("pair_mode", None)
-        state["scan_mode"] = "pro"
-        state.pop("pressure", None)
-        await show(q, "Pro Scan · entry window\nA signal's entry must start within this window.",
-                   InlineKeyboardMarkup([
-            [btn(f"{n} min", f"lsess:win:{n}", "primary") for n in (3, 4, 5, 6)],
-            [btn("Back", "lsess:auto", "danger")]]))
-    elif (action == "ai" and "min_payout" in state) or (action == "win" and state.get("scan_mode") == "pro"):
-        if action == "ai":
-            state["scan_mode"] = "fast"
-            state.pop("pair_mode", None)
-            state.pop("pro_window", None)
-            state.pop("entry_window", None)
-            state.pop("pressure", None)
-        else:
-            state["pro_window"] = int(parts[2])
-            state.pop("entry_window", None)
+    elif action in ("ai", "pro") and "min_payout" in state:
+        state["scan_mode"] = "pro" if action == "pro" else "fast"
+        for key in ("pair_mode", "pro_window", "entry_window", "pressure"):
+            state.pop(key, None)
         await show(q, f"{scan_name(state)} · pressure check\n"
                    "ON: running-candle pressure can change the direction before posting.\n"
                    "OFF: Trend/Time keep their direction; Pulse follows the Supertrend line.",
                    InlineKeyboardMarkup([
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
-            [btn("Back", "lsess:pro" if action == "win" else "lsess:auto", "danger")]]))
+            [btn("Back", "lsess:auto", "danger")]]))
     elif action == "pr" and "scan_mode" in state:
         state["pressure"] = parts[2] == "on"
-        back = ("lsess:deep" if state["scan_mode"] == "deep" else
+        back = (f"lsess:{state['scan_mode']}" if state["scan_mode"] in ("deep", "micro") else
                 f"lsess:confirm:{state['confirmations']}" if state["scan_mode"] == "advance" and
                 state.get("confirmations") in (3, 4, 5) else "lsess:auto")
+        def gap_button(n, name):                 # 1 = no gap: the next candle
+            on = state.get("entry_window") == n
+            return btn(name + (" ✅" if on else ""), f"lsess:gap:{n}", "success" if on else "primary")
+
+        await show(q, f"{scan_name(state)} · Select entry window", InlineKeyboardMarkup([
+            [gap_button(1, "⚡ Next Candle")],
+            [gap_button(3, "3 min"), gap_button(4, "4 min")],
+            [gap_button(5, "5 min"), gap_button(6, "6 min")],
+            [btn("Back", back, "danger")]]))
+    elif action == "gap" and "pressure" in state:
+        state["entry_window"] = int(parts[2])
         await show(q, "Select partial report interval", InlineKeyboardMarkup([
             [btn(f"{n} min", f"lsess:report:{n}", "primary") for n in (15, 30, 60)],
             [btn("🔕 Partial OFF", "lsess:report:0", "danger")],
-            [btn("Back", back, "danger")]]))
+            [btn("Back", f"lsess:pr:{'on' if state['pressure'] else 'off'}", "danger")]]))
     elif action == "report" and "pressure" in state and (
             state.get("scan_mode") != "advance" or state.get("confirmations") in (3, 4, 5)):
         state["partial_minutes"] = int(parts[2])
@@ -3066,25 +3074,20 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         await show(q, "Select message mode for signals and results", InlineKeyboardMarkup([
             [btn("🖼 Chart image", "lsess:msg:chart", "primary"), btn("📝 Text only", "lsess:msg:text", "primary")],
             [btn("Back", "lsess:auto", "danger")]]))
-    elif action in ("msg", "mtgp", "gap") and "partial_minutes" in state and (action == "msg" or "message_mode" in state):
+    elif action in ("msg", "mtgp") and "partial_minutes" in state and (action == "msg" or "message_mode" in state):
         if action == "msg":
             state["message_mode"] = parts[2]
-        elif action == "gap":
-            state["entry_window"] = int(parts[2])
         else:
             state["mtg_check"] = parts[2] == "on"
         mode_label = "Chart image" if state["message_mode"] == "chart" else "Text only"
         mtg_on = state.get("mtg_check", False)
-        window_row = [[
-            btn(f"{n} min{' ✅' if entry_gap(state) == n else ''}", f"lsess:gap:{n}",
-                "success" if entry_gap(state) == n else "primary") for n in (3, 4, 5, 6)]]
         await show(q, f"📡 {scan_name(state)} · {state['broker']} · {live_market_label(state)}\n"
                    f"{pressure_label(state)}{window_label(state)}\n"
                    f"{partial_label(state)}\n"
                    f"Signals and results: {mode_label}\n"
                    f"Money management: {pnl.system_label(pnl.account(user.id))}\n"
                    f"MTG pressure check: {'ON' if mtg_on else 'OFF'}",
-                   InlineKeyboardMarkup([*window_row, [btn(f"🔄 MTG Pressure Check: {'ON ✅' if mtg_on else 'OFF'}",
+                   InlineKeyboardMarkup([[btn(f"🔄 MTG Pressure Check: {'ON ✅' if mtg_on else 'OFF'}",
                                               f"lsess:mtgp:{'off' if mtg_on else 'on'}",
                                               "success" if mtg_on else "primary")],
                                          [btn("💰 Money Management", "mm:menu:confirm", "primary")],
@@ -3514,7 +3517,7 @@ async def _auto_live_scan(context, sid) -> None:
     if meta.get("scan_mode") == "autoheat":
         await best_heat_live_scan(context, sid, meta)
         return
-    if meta.get("scan_mode") in ("advance", "deep"):
+    if meta.get("scan_mode") in ("advance", "deep", "micro"):
         await timed_live_scan(context, sid, meta)
         return
     pro = scan_name(meta) == "Pro Scan"         # measured history only: no Pulse
@@ -3677,44 +3680,42 @@ def grid_entry(next_open: datetime, gap: int) -> datetime:
     return next_open + timedelta(minutes=-next_open.minute % gap)
 
 
-async def pressure_check(context, it: dict) -> tuple[str | None, int | None, str]:
+FLIP_PRESSURE_PERCENT = int(os.getenv("LIVE_FLIP_PRESSURE", "65"))   # opposite pressure needed to flip
+
+
+async def pressure_check(context, it: dict) -> tuple[str, int | None, str]:
     """(direction to post, buyer %, what was seen) for an Advance, Deep or Heatmap signal about to post.
 
-    Pressure against the signal flips CALL/PUT. A None direction means there was no data: skip it."""
+    Only opposite pressure of FLIP_PRESSURE_PERCENT or more flips CALL/PUT. Otherwise, and when there
+    is no candle data, the original direction is kept."""
     side = str(it["side"]).upper()
     try:
         frame, minute = await asyncio.wait_for(candle_frame(context.application.bot_data["session"],
                                                             it.get("broker", "quotex"), it["pair"]), 8)
-        if frame is None:
-            return None, None, "no candle data came back, so pressure could not be checked → skipped"
-        seen, pressure, buyers = [], None, None
-        for stamp, name in ((minute, "running"), (minute - pd.Timedelta(minutes=1), "closed")):
-            if stamp not in frame.index:
-                seen.append(f"{name} candle missing")
+        buyers = None
+        for stamp in (minute, minute - pd.Timedelta(minutes=1)):   # closed candle only if no running one
+            if frame is None or stamp not in frame.index:
                 continue
             candle = frame.loc[[stamp]].iloc[-1]
-            value = candle_pressure(candle)
             span = float(candle["high"] - candle["low"])
-            share = round(100 * float(candle["close"] - candle["low"]) / span) if span > 0 else 50
-            buyers = share if buyers is None or value != "NEUTRAL" else buyers
-            seen.append(f"{name} {stamp:%H:%M} {value}")
-            if value != "NEUTRAL":
-                pressure = value
+            if span > 0:
+                buyers = round(100 * float(candle["close"] - candle["low"]) / span)
                 break
     except Exception as exc:
         log.warning("Pressure check failed for %s: %r", it["pair"], exc)
-        return None, None, f"pressure check failed ({type(exc).__name__}) → skipped"
-    if not seen or all("missing" in x for x in seen):
-        return None, None, "the feed has no recent candle → skipped"
-    final = pressure or side
-    outcome = f"flipped to {final}" if final != side else f"stays {side}"
-    return final, buyers, (f"signal {side}; {', '.join(seen)}; buyers {buyers}% / sellers {100 - buyers}% "
-                           f"→ {outcome}")
+        return side, None, f"pressure check failed ({type(exc).__name__}) → original {side} kept"
+    if buyers is None:
+        return side, None, f"no usable candle from the feed → original {side} kept"
+    against = 100 - buyers if side == "CALL" else buyers
+    final = ("PUT" if side == "CALL" else "CALL") if against >= FLIP_PRESSURE_PERCENT else side
+    outcome = f"flipped {side} → {final}" if final != side else f"{side} unchanged"
+    return final, buyers, f"buyers {buyers}% / sellers {100 - buyers}% → {outcome}"
 
 
 async def timed_live_scan(context, sid, meta):
     """Scan as a candle opens and schedule the signal on the next gap slot."""
     deep = meta.get("scan_mode") == "deep"
+    micro = meta.get("scan_mode") == "micro"
     now = signals.now_feed()
     next_open = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
     entry = grid_entry(next_open, entry_gap(meta))
@@ -3750,8 +3751,12 @@ async def timed_live_scan(context, sid, meta):
                 candle_frame(session, broker, market["symbol"]), timeout=min(3, remaining))
             if frame is None or frame.empty or frame.index[-1] < minute - pd.Timedelta(minutes=1):
                 continue
-            side, votes = (deep_scan.evaluate(frame) if deep else
-                           advance_scan.evaluate(frame, meta.get("confirmations", 3)))
+            if micro:
+                side, green, red = micro_scan.evaluate(frame, minute)
+                votes = {"Green candles": str(green), "Red candles": str(red)}
+            else:
+                side, votes = (deep_scan.evaluate(frame) if deep else
+                               advance_scan.evaluate(frame, meta.get("confirmations", 3)))
         except Exception as exc:
             log.debug("Timed scan skipped %s: %r", market["symbol"], exc)
             continue
@@ -3764,10 +3769,10 @@ async def timed_live_scan(context, sid, meta):
             return
         direction = "BUY" if side == "CALL" else "SELL"
         signal = signals.Signal(market["symbol"], entry.isoformat(), side, name=signals.pretty_name(market),
-                                broker=broker, payout=signals._payout(market), strategy="deep" if deep else "advance",
+                                broker=broker, payout=signals._payout(market), strategy="micro" if micro else "deep" if deep else "advance",
                                 ta_votes=sum(v == direction for v in votes.values()))
         for idx in live.append_signals(sid, [signal]):
-            live.update_item(sid, idx, **({"deep_scan": True} if deep else {"advance_scan": True}),
+            live.update_item(sid, idx, **({"micro_scan": True} if micro else {"deep_scan": True} if deep else {"advance_scan": True}),
                              confirm_pressure=bool(meta.get("pressure")), indicator_votes=votes,
                              post_at=(entry - timedelta(seconds=TIMED_POST_LEAD) if meta.get("pressure")
                                       else signals.now_feed()).isoformat())
@@ -3840,7 +3845,7 @@ async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def schedule_auto_live_session(app, sid):
     meta = (live.get(sid) or {}).get("meta") or {}
-    interval = 5 if meta.get("scan_mode") in ("advance", "deep", "autoheat") else 20
+    interval = 5 if meta.get("scan_mode") in ("advance", "deep", "micro", "autoheat") else 20
     app.job_queue.run_repeating(auto_live_session_job, interval=interval, first=1,
                                data={"sid": sid}, name=f"autosession:{sid}",
                                job_kwargs={"max_instances": 1, "coalesce": True})
@@ -4901,7 +4906,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(button, pattern=r"^adm:heat:(quotex|pocket_option):\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(
         mm_button, pattern=r"^mm:(menu|set:(falcon|martingale|fibonacci|dalembert|kelly|masaniello)|masa:(trades|wins|bank):(up|down)):(live|future|confirm)$"))
-    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|category|cat:(currencies|crypto|commodities|stocks|indices|all)|catgo|auto|bestheat|ai|pro|advance|deep|confirm:(3|4|5)|pr:(on|off)|win:(3|4|5|6)|gap:(3|4|5|6)|report:(0|15|30|60)|msg:(chart|text)|mtgp:(on|off)|go)$"))
+    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|category|cat:(currencies|crypto|commodities|stocks|indices|all)|catgo|auto|bestheat|ai|pro|advance|deep|micro|confirm:(3|4|5)|pr:(on|off)|win:(3|4|5|6)|gap:(1|3|4|5|6)|report:(0|15|30|60)|msg:(chart|text)|mtgp:(on|off)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|asel:(currencies|crypto|commodities|stocks|indices)|asset:sel|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|livepartial:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
