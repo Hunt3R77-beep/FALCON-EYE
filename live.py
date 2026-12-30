@@ -356,7 +356,7 @@ def partial_pair_name(item: dict) -> str:
 def partial_tables(items: list) -> list[str]:
     """OTC and real-market tables, laid out like the future signal list report (HTML)."""
     models = {"time": "TOD", "trend": "TRND", "reversal": "TRREV", "pullback": "PBACK", "breakout": "BRKRT",
-              "pulse": "PULSE", "advance": "ADV", "deep": "DEEP", "micro": "MICRO", "autoheat": "HEAT"}
+              "pulse": "PULSE", "advance": "ADV", "deep": "DEEP", "micro": "MICRO", "falcon": "FALCN", "autoheat": "HEAT"}
     out = []
     for title, otc in (("OTC MARKETS", True), ("REAL MARKETS", False)):
         group = [i for i in items if str(i.get("pair", "")).lower().endswith("_otc") == otc]
@@ -447,14 +447,18 @@ def format_message(it: dict, sess: dict | None = None) -> str:
     lines = ["👑 FALCON EYE SIGNAL", f"╔════════════════════════════╗",
              f"║  {icon}  {side}  {action}  ║", f"╚════════════════════════════╝",
              ("📥 ENTER AT THE TIME BELOW · 1-STEP MTG" if it.get("advance_scan") or it.get("deep_scan") or it.get("micro_scan")
-              or it.get("auto_heat_scan") else "📥 ENTER ON NEXT CANDLE · 1-STEP MTG"), signals.LINE,
+              or it.get("falcon_scan") or it.get("auto_heat_scan") else "📥 ENTER ON NEXT CANDLE · 1-STEP MTG"), signals.LINE,
              f"ASSET    {it['name'].upper()}", f"PAYOUT   {float(it.get('payout') or 0):.0f}%",
              f"ENTRY    {entry.strftime('%I:%M %p')} ({signals.tz_label()})",
              "EXPIRY   1 MIN · 60 SEC COUNTDOWN",
              f"BROKER   {_broker_name(it)}"]
+    if it.get("falcon_setup"):
+        f = it["falcon_setup"]
+        lines.append(f"SETUP    {f['strategy']} · Pressure {'ON' if f['pressure'] else 'OFF'}")
+        lines.append(f"1H TEST  {f['trades']} trades · {f['win_mtg']}% with MTG · {f['win_direct']}% direct")
     if it.get("buy_pct") is not None:
         lines.append(f"PRESSURE 🟢 Buyers {it['buy_pct']}% · 🔴 Sellers {100 - it['buy_pct']}%")
-    if it.get("setup") and not (it.get("advance_scan") or it.get("deep_scan") or it.get("micro_scan")):
+    if it.get("setup") and not (it.get("advance_scan") or it.get("deep_scan") or it.get("micro_scan") or it.get("falcon_scan")):
         lines.append(f"SETUP    {it['setup']}")
         if it.get("flipped"):
             lines.append("DIRECTION updated by live checks")

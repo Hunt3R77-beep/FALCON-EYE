@@ -35,7 +35,8 @@ import backup  # noqa: E402
 import backtest  # noqa: E402
 import chart  # noqa: E402
 import deep_scan
-import micro_scan  # noqa: E402
+import micro_scan
+import falcon_scan  # noqa: E402
 import live  # noqa: E402
 import monitor  # noqa: E402
 import pair_heatmap  # noqa: E402
@@ -389,7 +390,7 @@ def strategy_label(mode: str) -> str:
     return {"auto": "AUTO (AI) · ALL STRATEGIES", "time": "TIME OF DAY",
             "trend": "TREND", "reversal": "TREND REVERSAL", "pullback": "TREND PULLBACK", "breakout": "BREAKOUT RETEST",
             "pulse": "PULSE", "override": "OVERRIDE", "advance": "ADVANCE SCAN",
-            "deep": "DEEP SCAN", "micro": "MICRO TREND SCAN", "autoheat": "AUTO HEATMAP"}.get(mode, "AUTO (AI)")
+            "deep": "DEEP SCAN", "micro": "MICRO TREND SCAN", "falcon": "FALCON EYE SCAN", "autoheat": "AUTO HEATMAP"}.get(mode, "AUTO (AI)")
 
 
 def strategy_text(st: dict) -> str:
@@ -1005,7 +1006,8 @@ def strategy_day_rows(source):
             if not isinstance(sess, dict) or "items" not in sess:
                 continue
             meta = sess.get("meta") or {}
-            mode = ("Micro Trend Scan" if meta.get("scan_mode") == "micro" else
+            mode = ("Falcon Eye Scan" if meta.get("scan_mode") == "falcon" else
+                    "Micro Trend Scan" if meta.get("scan_mode") == "micro" else
                     "Deep Scan" if meta.get("scan_mode") == "deep" else
                     "Advance Scan" if meta.get("scan_mode") == "advance" else
                     "Pro Scan" if meta.get("scan_mode") == "pro" else
@@ -1423,7 +1425,7 @@ class AdvanceNoticeExpired(Exception):
 
 def check_advance_notice(item):
     if (item.get("advance_scan") or item.get("deep_scan") or item.get("micro_scan")
-            or item.get("auto_heat_scan")) and (
+            or item.get("falcon_scan") or item.get("auto_heat_scan")) and (
             datetime.fromisoformat(item["entry"]) - signals.now_feed()).total_seconds() < 35:
         raise AdvanceNoticeExpired
 
@@ -2636,7 +2638,7 @@ live_session_setup = {}
 
 
 def scan_name(meta) -> str:
-    return {"pro": "Pro Scan", "advance": "Advance Scan", "deep": "Deep Scan", "micro": "Micro Trend Scan", "autoheat": "Auto Heatmap"}.get(
+    return {"pro": "Pro Scan", "advance": "Advance Scan", "deep": "Deep Scan", "micro": "Micro Trend Scan", "falcon": "Falcon Eye Scan", "autoheat": "Auto Heatmap"}.get(
         meta.get("scan_mode"), "Fast Scan")
 
 
@@ -2645,6 +2647,8 @@ def pressure_on(meta) -> bool:
 
 
 def pressure_label(meta) -> str:
+    if meta.get("scan_mode") == "falcon":
+        return "Pressure: auto-tested"
     return f"Pressure {'ON' if pressure_on(meta) else 'OFF'}"
 
 
@@ -2743,6 +2747,7 @@ async def show_live_strategies(q):
         [btn("⚡ Fast Scan", "lsess:ai", "primary"), btn("💎 Pro Scan", "lsess:pro", "primary")],
         [btn("🔬 Advance Scan", "lsess:advance", "primary"), btn("🔎 Deep Scan", "lsess:deep", "primary")],
         [btn("📶 Micro Trend Scan", "lsess:micro", "primary")],
+        [btn("🦅 Falcon Eye Scan", "lsess:falcon", "success")],
         [btn("Back", "lsess:category", "danger")]]))
 
 
@@ -3047,8 +3052,13 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
                    InlineKeyboardMarkup([
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
             [btn("Back", "lsess:auto", "danger")]]))
-    elif action == "pr" and "scan_mode" in state:
-        state["pressure"] = parts[2] == "on"
+    elif (action == "pr" and "scan_mode" in state) or (action == "falcon" and "min_payout" in state):
+        if action == "falcon":
+            for key in ("pair_mode", "entry_window", "pro_window", "confirmations", "partial_minutes"):
+                state.pop(key, None)
+            state.update(scan_mode="falcon", pressure=False)
+        else:
+            state["pressure"] = parts[2] == "on" and state["scan_mode"] != "falcon"
         back = (f"lsess:{state['scan_mode']}" if state["scan_mode"] in ("deep", "micro") else
                 f"lsess:confirm:{state['confirmations']}" if state["scan_mode"] == "advance" and
                 state.get("confirmations") in (3, 4, 5) else "lsess:auto")
@@ -3237,9 +3247,9 @@ def candle_pressure(candle) -> str:
     return "CALL" if buy >= 0.60 else "PUT" if buy <= 0.40 else "NEUTRAL"
 
 
-async def candle_frame(session, broker, pair):
+async def candle_frame(session, broker, pair, count=100):
     """(frame indexed by candle OPEN time, current feed minute) or (None, None)."""
-    payload = await feed.api_get(session, "/candles", broker=broker, pair=pair, count=100)
+    payload = await feed.api_get(session, "/candles", broker=broker, pair=pair, count=count)
     frame = feed.parse_candles(payload, broker)
     if frame is None or frame.empty:
         return None, None
@@ -3517,7 +3527,7 @@ async def _auto_live_scan(context, sid) -> None:
     if meta.get("scan_mode") == "autoheat":
         await best_heat_live_scan(context, sid, meta)
         return
-    if meta.get("scan_mode") in ("advance", "deep", "micro"):
+    if meta.get("scan_mode") in ("advance", "deep", "micro", "falcon"):
         await timed_live_scan(context, sid, meta)
         return
     pro = scan_name(meta) == "Pro Scan"         # measured history only: no Pulse
@@ -3716,6 +3726,7 @@ async def timed_live_scan(context, sid, meta):
     """Scan as a candle opens and schedule the signal on the next gap slot."""
     deep = meta.get("scan_mode") == "deep"
     micro = meta.get("scan_mode") == "micro"
+    falcon = meta.get("scan_mode") == "falcon"
     now = signals.now_feed()
     next_open = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
     entry = grid_entry(next_open, entry_gap(meta))
@@ -3748,10 +3759,14 @@ async def timed_live_scan(context, sid, meta):
         live.update_session_meta(sid, cursor=cursor)
         try:
             frame, minute = await asyncio.wait_for(
-                candle_frame(session, broker, market["symbol"]), timeout=min(3, remaining))
+                candle_frame(session, broker, market["symbol"], 160 if falcon else 100), timeout=min(3, remaining))
             if frame is None or frame.empty or frame.index[-1] < minute - pd.Timedelta(minutes=1):
                 continue
-            if micro:
+            tested = {}
+            if falcon:                       # off the event loop: it replays an hour of candles
+                side, tested = await asyncio.to_thread(falcon_scan.evaluate, frame, minute, entry)
+                votes = {}
+            elif micro:
                 side, green, red = micro_scan.evaluate(frame, minute)
                 votes = {"Green candles": str(green), "Red candles": str(red)}
             else:
@@ -3769,10 +3784,10 @@ async def timed_live_scan(context, sid, meta):
             return
         direction = "BUY" if side == "CALL" else "SELL"
         signal = signals.Signal(market["symbol"], entry.isoformat(), side, name=signals.pretty_name(market),
-                                broker=broker, payout=signals._payout(market), strategy="micro" if micro else "deep" if deep else "advance",
+                                broker=broker, payout=signals._payout(market), strategy="falcon" if falcon else "micro" if micro else "deep" if deep else "advance",
                                 ta_votes=sum(v == direction for v in votes.values()))
         for idx in live.append_signals(sid, [signal]):
-            live.update_item(sid, idx, **({"micro_scan": True} if micro else {"deep_scan": True} if deep else {"advance_scan": True}),
+            live.update_item(sid, idx, **({"falcon_scan": True, "falcon_setup": tested} if falcon else {"micro_scan": True} if micro else {"deep_scan": True} if deep else {"advance_scan": True}),
                              confirm_pressure=bool(meta.get("pressure")), indicator_votes=votes,
                              post_at=(entry - timedelta(seconds=TIMED_POST_LEAD) if meta.get("pressure")
                                       else signals.now_feed()).isoformat())
@@ -3845,7 +3860,7 @@ async def auto_live_partial_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 def schedule_auto_live_session(app, sid):
     meta = (live.get(sid) or {}).get("meta") or {}
-    interval = 5 if meta.get("scan_mode") in ("advance", "deep", "micro", "autoheat") else 20
+    interval = 5 if meta.get("scan_mode") in ("advance", "deep", "micro", "falcon", "autoheat") else 20
     app.job_queue.run_repeating(auto_live_session_job, interval=interval, first=1,
                                data={"sid": sid}, name=f"autosession:{sid}",
                                job_kwargs={"max_instances": 1, "coalesce": True})
@@ -4906,7 +4921,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(button, pattern=r"^adm:heat:(quotex|pocket_option):\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(
         mm_button, pattern=r"^mm:(menu|set:(falcon|martingale|fibonacci|dalembert|kelly|masaniello)|masa:(trades|wins|bank):(up|down)):(live|future|confirm)$"))
-    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|category|cat:(currencies|crypto|commodities|stocks|indices|all)|catgo|auto|bestheat|ai|pro|advance|deep|micro|confirm:(3|4|5)|pr:(on|off)|win:(3|4|5|6)|gap:(1|3|4|5|6)|report:(0|15|30|60)|msg:(chart|text)|mtgp:(on|off)|go)$"))
+    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|category|cat:(currencies|crypto|commodities|stocks|indices|all)|catgo|auto|bestheat|ai|pro|advance|deep|micro|falcon|confirm:(3|4|5)|pr:(on|off)|win:(3|4|5|6)|gap:(1|3|4|5|6)|report:(0|15|30|60)|msg:(chart|text)|mtgp:(on|off)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|asel:(currencies|crypto|commodities|stocks|indices)|asset:sel|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|livepartial:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
