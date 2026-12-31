@@ -1483,6 +1483,10 @@ async def mtg_direction_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             report = f"pressure {pressure}, signal {side} ({values})"
             if pressure not in ("CALL", "PUT") or pressure == side:
                 report += " → no change"
+                if signals.now_feed() < close:
+                    await context.bot.send_message(
+                        sess["channel_id"],
+                        f"🔎 MTG CHECK · {it['name'].upper()}\n✅ MTG stays {side} {'⬆️' if side == 'CALL' else '⬇️'}")
             elif signals.now_feed() >= close:
                 report += " → too late, candle already closed"
             else:
@@ -1500,30 +1504,6 @@ async def mtg_direction_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         report = f"check failed ({type(e).__name__}: {e})"
         log.warning("MTG direction check failed for session %s signal %s", sid, idx, exc_info=True)
     log.info("MTG check session %s signal %s %s: %s", sid, idx, it["pair"], report)
-    try:                                                        # private note so the owner can verify it
-        await context.bot.send_message(sess["user_id"], f"🔎 MTG check · {it['name']}: {report}")
-    except Exception:
-        log.warning("Couldn't send the MTG check note for session %s", sid, exc_info=True)
-
-
-async def against_trend(context, sess: dict, it: dict) -> bool:
-    """Trend Check ON: skip a signal that goes against the 1-minute Supertrend. Tells the owner."""
-    side = str(it["side"]).upper()
-    try:
-        trend = await asyncio.wait_for(signals.live_pulse_direction(
-            context.application.bot_data["session"], it["pair"], it.get("broker", "quotex")), 5)
-    except Exception as exc:
-        log.warning("Trend check failed for %s: %r", it["pair"], exc)
-        trend = None
-    skip = trend is not None and trend != side
-    note = ("trend could not be read → posted" if trend is None else
-            f"signal {side}, trend {trend} → {'skipped' if skip else 'posted'}")
-    log.info("Trend check %s: %s", it["pair"], note)
-    try:
-        await context.bot.send_message(sess["user_id"], f"📈 Trend check · {it['name']}: {note}")
-    except Exception:
-        log.warning("Couldn't send the trend note", exc_info=True)
-    return skip
 
 
 async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1675,14 +1655,15 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if code in ("PENDING", "MTG_WAIT", "NO DATA"):
         if attempt < live.RESULT_RETRIES:            # feed still catching up, or MTG candle not closed yet
             if code == "MTG_WAIT" and not it.get("mtg_posted") and not live.is_ignored(it):
-                side = it["side"].lower()
+                mtg_side = str(it.get("mtg_side") or it["side"]).upper()    # the direction the MTG check sent
+                side = mtg_side.lower()
                 mtg_sticker = live.LIVE_STICKERS.get(f"{side}_mtg")
                 try:
                     if mtg_sticker:
                         await context.bot.send_sticker(sess["channel_id"], mtg_sticker)
                     await context.bot.send_message(
                         sess["channel_id"],
-                        f"🔁 MTG 1 ENTRY · {it['name'].upper()} · {it['side']} · "
+                        f"🔁 MTG 1 ENTRY · {it['name'].upper()} · {mtg_side} · "
                         f"{signals.tz_label()} {signals.feed_to_display(datetime.fromisoformat(it['entry']) + timedelta(minutes=1)):%H:%M} · "
                         "60 SEC COUNTDOWN")
                     it["mtg_posted"] = True
