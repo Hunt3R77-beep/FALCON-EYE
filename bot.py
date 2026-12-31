@@ -37,7 +37,8 @@ import chart  # noqa: E402
 import deep_scan
 import micro_scan
 import falcon_backtest
-import pair_filter  # noqa: E402
+import pair_filter
+import supertrend  # noqa: E402
 import live  # noqa: E402
 import monitor  # noqa: E402
 import pair_heatmap  # noqa: E402
@@ -1506,6 +1507,46 @@ async def mtg_direction_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     log.info("MTG check session %s signal %s %s: %s", sid, idx, it["pair"], report)
 
 
+async def current_trend(session, pair: str, broker: str) -> tuple[str | None, bool]:
+    """(1-minute Supertrend direction, whether the running candle was included).
+
+    /candles returns closed candles only, so the running one is added from /tick."""
+    payload = await feed.api_get(session, "/candles", broker=broker, pair=pair, count=100)
+    frame = feed.parse_candles(payload, broker)
+    if frame is None or frame.empty:
+        return None, False
+    included = False
+    try:
+        running = await forming_candle(session, broker, pair)
+        if running is not None and running.name == frame.index.max() + pd.Timedelta(minutes=1):
+            row = pd.DataFrame([running.to_dict()], index=[running.name])
+            frame, included = pd.concat([frame, row]), True
+    except Exception as exc:
+        log.warning("Trend check: no running candle for %s: %r", pair, exc)
+    return supertrend.side(frame.sort_index()), included
+
+
+async def against_trend(context, sess: dict, it: dict) -> bool:
+    """Trend Check ON: skip a signal that goes against the 1-minute Supertrend. Tells the owner."""
+    side = str(it["side"]).upper()
+    try:
+        trend, running = await asyncio.wait_for(current_trend(
+            context.application.bot_data["session"], it["pair"], it.get("broker", "quotex")), 5)
+    except Exception as exc:
+        log.warning("Trend check failed for %s: %r", it["pair"], exc)
+        trend, running = None, False
+    skip = trend is not None and trend != side
+    note = ("trend could not be read → posted" if trend is None else
+            f"signal {side}, Supertrend {'🟢 GREEN' if trend == 'CALL' else '🔴 RED'}{'' if running else ' (closed candles only)'} "
+            f"→ {'skipped' if skip else 'posted'}")
+    log.info("Trend check %s: %s", it["pair"], note)
+    try:
+        await context.bot.send_message(sess["user_id"], f"📈 Trend check · {it['name']}: {note}")
+    except Exception:
+        log.warning("Couldn't send the trend note", exc_info=True)
+    return skip
+
+
 async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Posts one signal to the connected channel at its scheduled time."""
     sid, idx = context.job.data["sid"], context.job.data["idx"]
@@ -1548,6 +1589,10 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         if (post_at - signals.now_feed()).total_seconds() > 1:
             schedule_live(context.application, sid, idx)
             return
+    if (sess.get("meta") or {}).get("trend_check") and not it.get("falcon_scan"):
+        if await against_trend(context, sess, it):
+            live.set_status(sid, idx, "cancelled")   # scanning carries on for the next slot
+            return
     if it.get("pressure_done"):
         try:
             buyers, side, original = it.get("buy_pct"), str(it["side"]).upper(), it.get("checked_side")
@@ -1564,10 +1609,6 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:
             log.warning("Couldn't send the pressure check for session %s", sid, exc_info=True)
 
-    if (sess.get("meta") or {}).get("trend_check") and not it.get("falcon_scan"):
-        if await against_trend(context, sess, it):
-            live.set_status(sid, idx, "cancelled")   # scanning carries on for the next slot
-            return
     meta = sess.get("meta") or {}
     if meta.get("auto_session") and pair_filter.blocked(it.get("broker", "quotex"), it["pair"]):
         pair_filter.add_shadow(it, meta.get("scan_mode") or "list")     # scored silently, not posted
@@ -3859,7 +3900,8 @@ async def forming_candle(session, broker: str, pair: str):
     candle = (tick or {}).get("forming")
     if not candle or float(tick.get("age_seconds") or 0) > 5 or not 0 <= tick["epoch"] - candle["epoch"] < 60:
         return None
-    return pd.Series({k: float(candle[k]) for k in ("open", "high", "low", "close")})
+    return pd.Series({k: float(candle[k]) for k in ("open", "high", "low", "close")},
+                     name=pd.Timestamp(candle["time"]) if candle.get("time") else None)
 
 
 async def pressure_check(context, it: dict) -> tuple[str, int | None, str]:

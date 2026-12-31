@@ -7,6 +7,7 @@ import pandas as pd
 from PIL import Image, ImageDraw, ImageFont
 
 import signals
+import supertrend
 
 W, H, S = 1280, 800, 2                       # drawn at 2x and scaled down for smooth edges
 BG, PANEL, GRID = (11, 15, 23), (17, 23, 34), (33, 42, 58)
@@ -112,6 +113,8 @@ def render_signal_chart(candles: pd.DataFrame, item: dict, session: dict | None 
     c = Canvas()
     left, right, top, bottom = 24, W - 112, 128, H - 118
     step = (right - left) / len(view)
+    show_trend = bool(((session or {}).get("meta") or {}).get("trend_check"))
+    trend = supertrend.compute(data).reindex(view.index) if show_trend else None
     ema_fast = data["close"].ewm(span=9, adjust=False).mean().reindex(view.index)
     ema_slow = data["close"].ewm(span=21, adjust=False).mean().reindex(view.index)
     hi, lo = known["high"].max(), known["low"].min()
@@ -175,7 +178,13 @@ def render_signal_chart(candles: pd.DataFrame, item: dict, session: dict | None 
         c.line([(px(i), py(row.high)), (px(i), py(row.low))], color, 1.6)
         y0, y1 = sorted((py(row.open), py(row.close)))
         c.box(px(i) - body / 2, y0, px(i) + body / 2, max(y1, y0 + 1.5), color, 2)
-    for series, color in ((ema_fast, FAST), (ema_slow, SLOW)):
+    if show_trend:                                       # Supertrend replaces the averages
+        for i in range(1, len(view)):
+            a, b = trend.iloc[i - 1], trend.iloc[i]
+            if pd.notna(a["line"]) and pd.notna(b["line"]) and a["direction"] == b["direction"] \
+                    and lo <= a["line"] <= hi and lo <= b["line"] <= hi:
+                c.line([(px(i - 1), py(a["line"])), (px(i), py(b["line"]))], UP if b["direction"] > 0 else DOWN, 3)
+    for series, color in (() if show_trend else ((ema_fast, FAST), (ema_slow, SLOW))):
         points = [(px(i), py(v)) for i, v in enumerate(series) if pd.notna(v) and lo <= v <= hi]
         if len(points) > 1:
             c.line(points, color + (220,), 1.6)
@@ -207,8 +216,13 @@ def render_signal_chart(candles: pd.DataFrame, item: dict, session: dict | None 
         if stamp.minute % 5 == 0:
             shown = signals.feed_to_display((stamp - shift).to_pydatetime())
             c.text(px(i), bottom + 10, f"{shown:%H:%M}", 13, MUTED, anchor="ma")
-    c.text(left + 4, top + 4, "EMA 9", 13, FAST, True)
-    c.text(left + 70, top + 4, "EMA 21", 13, SLOW, True)
+    if show_trend:
+        green = supertrend.compute(data.loc[:known.index[-1]])["direction"].iloc[-1] > 0
+        c.text(left + 4, top + 4, f"SUPERTREND {supertrend.PERIOD}, {supertrend.MULTIPLIER:g}  ·  "
+               + ("GREEN" if green else "RED"), 13, UP if green else DOWN, True)
+    else:
+        c.text(left + 4, top + 4, "EMA 9", 13, FAST, True)
+        c.text(left + 70, top + 4, "EMA 21", 13, SLOW, True)
 
     # ---- footer
     when = signals.feed_to_display(datetime.fromisoformat(item["entry"]))
