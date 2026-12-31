@@ -36,7 +36,8 @@ import backtest  # noqa: E402
 import chart  # noqa: E402
 import deep_scan
 import micro_scan
-import falcon_backtest  # noqa: E402
+import falcon_backtest
+import pair_filter  # noqa: E402
 import live  # noqa: E402
 import monitor  # noqa: E402
 import pair_heatmap  # noqa: E402
@@ -560,6 +561,7 @@ def admin_markup() -> InlineKeyboardMarkup:
         [btn("👥 Subscribers", "adm:subs", "primary"), btn("🆕 Recent Users", "adm:users", "primary")],
         [btn("➕ Grant Access", "adm:grant", "success"), btn("➖ Revoke Access", "adm:revoke", "danger")],
         [maintenance_button],
+        [btn("📉 Pair Stats", "adm:pairs", "primary")],
         [btn("📡 Feed / Socket Status", "adm:feed", "primary")],
         [btn("🩺 Diagnose Real Market", "adm:diag", "primary")],
         [btn("🔒 Toggle VIP-only", "adm:vip", "primary"), btn("📈 Backtest", "adm:bt", "primary")],
@@ -1586,6 +1588,12 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         if await against_trend(context, sess, it):
             live.set_status(sid, idx, "cancelled")   # scanning carries on for the next slot
             return
+    meta = sess.get("meta") or {}
+    if meta.get("auto_session") and pair_filter.blocked(it.get("broker", "quotex"), it["pair"]):
+        pair_filter.add_shadow(it, meta.get("scan_mode") or "list")     # scored silently, not posted
+        live.set_status(sid, idx, "cancelled")                          # scanning carries on
+        log.info("Pair filter held back %s for session %s", it["pair"], sid)
+        return
     if live.classify_entry(it["entry"], signals.now_feed()) == "missed":
         live.set_status(sid, idx, "missed")          # too late to be useful (e.g. bot was down)
     else:
@@ -1718,6 +1726,11 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         live._save(db)
     live.set_result(sid, idx, code)
     live.register_result(sid, idx, code)             # pair lock / loss break
+    try:
+        done = live.item(sid, idx)
+        pair_filter.record(done, code, (live.get(sid).get("meta") or {}).get("scan_mode") or "list")
+    except Exception:
+        log.warning("Couldn't store the pair result for session %s", sid, exc_info=True)
     sess = live.get(sid)
     try:
         mm_lines = await sync_live_pnl(sid, context.application.bot_data["session"])
@@ -4264,6 +4277,8 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show(q, pnl.home_text(user.id), PNL_MARKUP)
     elif data == "adm":
         await show(q, admin_text(), admin_markup())
+    elif data == "adm:pairs":
+        await show(q, pair_filter.report(), ADMIN_BACK)
     elif data == "adm:restart":
         await show(q, "♻️ Restart the bot?\nIt goes offline for a short time. Live sessions resume after it starts.",
                    InlineKeyboardMarkup([[btn("Yes, restart", "adm:restartok", "danger"), btn("Cancel", "adm", "primary")]]))
@@ -4869,12 +4884,21 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # ---------- Lifecycle ----------
+async def pair_shadow_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        await pair_filter.score_shadows(context.application.bot_data["session"])
+    except Exception:
+        log.warning("Couldn't score held-back signals", exc_info=True)
+
+
 async def post_init(app: Application) -> None:
     app.bot_data["session"] = aiohttp.ClientSession()
     asyncio.create_task(compress_candle_stores(), name="candle-store-compression")
     if app.job_queue:
         app.job_queue.run_repeating(heat_seed_job, interval=15, first=1,
                                     name="heat-seed", job_kwargs={"max_instances": 1, "coalesce": True})
+        app.job_queue.run_repeating(pair_shadow_job, interval=60, first=30,
+                                    name="pair-shadows", job_kwargs={"max_instances": 1, "coalesce": True})
         app.job_queue.run_repeating(heat_backtest_job, interval=15, first=5,
                                     name="heat-backtests", job_kwargs={"max_instances": 1, "coalesce": True})
         for sess in live.active_sessions():
