@@ -310,9 +310,11 @@ def _price(value) -> str:
 def format_result(it: dict, sess: dict, mm_lines: list[str] | None = None) -> str:
     t = tally(sess)
     entry = signals.feed_to_display(datetime.fromisoformat(it["entry"]))
-    icon, action, side = _side_details(it["side"])
     result = it.get("result", "NO DATA")
     is_mtg = result in ("WIN1", "LOSS", "LOSS_TIE")
+    # an MTG result is headlined with the direction the MTG trade was actually taken in
+    changed = bool(is_mtg and it.get("mtg_side") and it["mtg_side"] != str(it["side"]).upper())
+    icon, action, side = _side_details(it["mtg_side"] if changed else it["side"])
     close_entry = entry + timedelta(minutes=2 if is_mtg else 1)
     title = "🏆 FALCON EYE RESULT"
     sub = "💰 MTG WIN · STEP 1" if result == "WIN1" else RESULT_LABEL.get(result, "❓ RESULT UNAVAILABLE")
@@ -323,8 +325,12 @@ def format_result(it: dict, sess: dict, mm_lines: list[str] | None = None) -> st
              f"ASSET    {it['name'].upper()}", f"SIDE     {side} / {action}",
              f"TIME     {entry.strftime('%I:%M %p')} → {close_entry.strftime('%I:%M %p')}",
              f"ZONE     {signals.tz_label()}"]
-    if it.get("mtg_side") and is_mtg:
-        lines.append(f"MTG SIDE {it['mtg_side']} (changed)")
+    if changed:
+        first_icon, first_action, first_side = _side_details(it["side"])
+        at = next(i for i, line in enumerate(lines) if line.startswith("SIDE "))
+        lines[at:at + 1] = [f"ENTRY    {first_side} / {first_action} ❌",
+                            f"MTG 1    {side} / {action} {'✅' if result == 'WIN1' else '❌' if result == 'LOSS' else '➖'}"
+                            "  🔄 direction changed"]
     if it.get("price_open") is not None or it.get("price_close") is not None:
         lines.append(f"PRICE    {_price(it.get('price_open'))} → {_price(it.get('price_close'))}")
     lines += [f"BROKER   {_broker_name(it)}", f"PAYOUT   {float(it.get('payout') or 0):.0f}%",
