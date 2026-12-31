@@ -7,10 +7,9 @@ import pandas as pd
 
 import feed
 
-PERIODS = {"1h": ("1 Hour", 1), "3h": ("3 Hours", 3), "6h": ("6 Hours", 6), "12h": ("12 Hours", 12),
-           "1d": ("1 Day", 24), "3d": ("3 Days", 72), "5d": ("5 Days", 120), "7d": ("7 Days", 168),
-           "14d": ("14 Days", 336)}
+HOURS = 1                                                       # the test period
 MIN_TRADES = int(os.getenv("FALCON_MIN_TRADES", "5"))
+MIN_WIN_MTG = float(os.getenv("FALCON_MIN_WIN_MTG", "0.80"))    # direct + MTG 1
 
 
 def directions(data: pd.DataFrame, trend: pd.Series) -> dict:
@@ -59,7 +58,8 @@ def directions(data: pd.DataFrame, trend: pd.Series) -> dict:
     return out
 
 
-def run(frame: pd.DataFrame, trend_of, hours: int, lead: int = 2, flip_at: float = 0.65) -> dict:
+def run(frame: pd.DataFrame, trend_of, lead: int = 2, extra: dict | None = None, hours: int = HOURS,
+        flip_at: float = 0.65) -> dict:
     """{(strategy, pressure, trend): [trades, direct, won incl. MTG 1, first-half trades, first-half won]}.
 
     `lead` is the distance from the last closed candle to the entry candle (2 = next candle)."""
@@ -81,7 +81,10 @@ def run(frame: pd.DataFrame, trend_of, hours: int, lead: int = 2, flip_at: float
           & (times[i + lead] - times[i] == lead * minute) & (times[i + lead + 1] - times[i + lead] == minute)]
     i = i[colour[i + lead] != 0]                                         # doji entries are not scored
     results = {}
-    for name, side in directions(data, trend).items():
+    sides = directions(data, trend)
+    for name, series in (extra or {}).items():              # other strategies replayed by the caller
+        sides[name] = series.reindex(data.index).fillna(0).to_numpy()
+    for name, side in sides.items():
         for pressure in (False, True):
             s = side[i].astype(int)
             if pressure:
@@ -100,33 +103,20 @@ def run(frame: pd.DataFrame, trend_of, hours: int, lead: int = 2, flip_at: float
     return results
 
 
-def thresholds(hours: int) -> tuple[float, float, float]:
-    """(min win rate with MTG, min direct, min in each half). Long periods can't hold 90%."""
-    total, direct = (0.90, 0.65) if hours <= 1 else (0.87, 0.60) if hours <= 6 else (0.83, 0.56)
-    total = float(os.getenv("FALCON_MIN_WIN_MTG", total))
-    return total, float(os.getenv("FALCON_MIN_WIN_DIRECT", direct)), total - 0.05
-
-
-def strong_setups(results: dict, hours: int, use_trend: bool) -> list:
+def strong_setups(results: dict, use_trend: bool) -> list:
     """Setups that pass, best first: [(score, strategy, pressure, trades, mtg %, direct %)]."""
-    need_total, need_direct, need_half = thresholds(hours)
     found = []
-    for (name, pressure, trend), (n, direct, won, half, half_won) in results.items():
-        if trend != use_trend or n < MIN_TRADES or not half:
+    for (name, pressure, trend), (n, direct, won, *_) in results.items():
+        if trend != use_trend or n < MIN_TRADES or won / n < MIN_WIN_MTG - 1e-9:
             continue
-        rate = won / n
-        if rate < need_total or direct / n < need_direct:
-            continue
-        if min(half_won / half, (won - half_won) / (n - half)) < need_half:
-            continue
-        z = 1.96                                      # Wilson lower bound: more trades count for more
+        rate, z = won / n, 1.96                       # Wilson lower bound: more trades count for more
         score = (rate + z * z / (2 * n) - z * ((rate * (1 - rate) + z * z / (4 * n)) / n) ** 0.5) / (1 + z * z / n)
         found.append((score, name, pressure, n, round(rate * 100), round(direct / n * 100)))
     return sorted(found, reverse=True)
 
 
 def pick(frame: pd.DataFrame | None, running: pd.Timestamp, entry, tables: dict, trend_of, use_trend: bool,
-         flip_at: float = 0.65) -> tuple[str | None, dict]:
+         extra_now: dict | None = None, flip_at: float = 0.65) -> tuple[str | None, dict]:
     """The best strong setup that has a signal now: (side, setup) or (None, {}).
 
     `tables` is {lead: strong_setups(...)} made by the backtest of this pair."""
@@ -144,7 +134,7 @@ def pick(frame: pd.DataFrame | None, running: pd.Timestamp, entry, tables: dict,
     last, t = data.iloc[-1], np.sign(trend.iloc[-1])
     span = last["high"] - last["low"]
     for _, name, pressure, n, total, direct in tables[lead]:
-        side = int(now[name][-1])
+        side = int(now[name][-1]) if name in now else (extra_now or {}).get(name, 0)
         if side and pressure and span > 0:
             buyers = (last["close"] - last["low"]) / span
             if (1 - buyers if side == 1 else buyers) >= flip_at - 1e-9:

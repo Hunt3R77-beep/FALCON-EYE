@@ -361,9 +361,9 @@ STEP_STRATEGY_MARKUP = InlineKeyboardMarkup([
 ])
 
 STEP2_MARKUP = InlineKeyboardMarkup([
-    [btn("Auto 🤖 (All Pairs)", "fa", "success")],
+    [btn("Auto (All Pairs)", "fa", "success")],
     [btn("⭐ Recommended Pairs", "recommended", "success")],
-    [btn("Manual🤑Select Pairs", "fman", "primary")],
+    [btn("Manual Select Pairs", "fman", "primary")],
     [btn("Back", "future", "danger")],
 ])
 PAGE = 12
@@ -1426,7 +1426,7 @@ class AdvanceNoticeExpired(Exception):
 def check_advance_notice(item):
     if (item.get("advance_scan") or item.get("deep_scan") or item.get("micro_scan")
             or item.get("falcon_scan") or item.get("auto_heat_scan")) and (
-            datetime.fromisoformat(item["entry"]) - signals.now_feed()).total_seconds() < 35:
+            datetime.fromisoformat(item["entry"]) - signals.now_feed()).total_seconds() < 25:     # posting starts at 37 s: allow for checks and sending
         raise AdvanceNoticeExpired
 
 
@@ -1446,7 +1446,7 @@ def add_first_trade_amount(caption: str, sess: dict, it: dict) -> str:
         return caption
 
 
-MTG_CHECK_SECOND = 54       # read the entry candle ~5 seconds before it closes
+MTG_CHECK_SECOND = 55       # read the entry candle ~5 seconds before it closes
 
 
 def schedule_mtg_check(app, sid: int, idx: int, it: dict) -> None:
@@ -1458,7 +1458,7 @@ def schedule_mtg_check(app, sid: int, idx: int, it: dict) -> None:
 
 
 async def mtg_direction_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Pressure against the signal at second 54: MTG goes the other way. Otherwise it stays."""
+    """Pressure against the signal at second 55: MTG goes the other way. Otherwise it stays."""
     sid, idx = context.job.data["sid"], context.job.data["idx"]
     sess = live.get(sid)
     it = sess["items"][idx] if sess else None
@@ -1468,17 +1468,14 @@ async def mtg_direction_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     close = entry + timedelta(minutes=1)
     broker = it.get("broker", "quotex")
     side = str(it["side"]).upper()
-    key = pd.Timestamp(entry + timedelta(minutes=0 if signals.CANDLE_TIME_IS_OPEN else 1))
-    report = "the feed never returned the running candle, so nothing could be checked"
+    report = "no fresh running candle from /tick, so nothing could be checked"
     try:
-        while signals.now_feed() < close - timedelta(seconds=1):
-            payload = await asyncio.wait_for(feed.api_get(context.application.bot_data["session"], "/candles",
-                                                          broker=broker, pair=it["pair"], count=10), 3)
-            frame = feed.parse_candles(payload, broker)
-            if frame is None or key not in frame.index:
-                await asyncio.sleep(1)                      # running candle not published yet: try again
+        while entry <= signals.now_feed() < close - timedelta(seconds=1):
+            candle = await asyncio.wait_for(forming_candle(context.application.bot_data["session"],
+                                                           broker, it["pair"]), 3)
+            if candle is None:
+                await asyncio.sleep(1)
                 continue
-            candle = frame.loc[[key]].iloc[-1]
             pressure = candle_pressure(candle)
             values = " ".join(f"{n[0].upper()} {float(candle[n]):.5f}" for n in ("open", "high", "low", "close"))
             report = f"pressure {pressure}, signal {side} ({values})"
@@ -1533,7 +1530,7 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     sess, it = live.get(sid), live.item(sid, idx)
     if not sess or not it or it["status"] != "pending":
         return                                       # cancelled or already handled
-    if it.get("pressure_only"):
+    if it.get("pressure_only") and not it.get("pressure_done"):
         if not await wait_for_open_result(sid, idx):
             await finish_check(context.bot, sid)
             return
@@ -1543,7 +1540,7 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         if it["status"] != "pending":
             return
         live.update_item(sid, idx, locked=True)      # direction is final from here
-    if str(it.get("strategy", "")).lower() == "pulse" and not it.get("pressure_only"):
+    if str(it.get("strategy", "")).lower() == "pulse" and not it.get("pressure_only") and not it.get("pressure_done"):
         try:
             pulse_session = context.application.bot_data["session"]
             pulse_broker = it.get("broker", "quotex")
@@ -1558,14 +1555,24 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:
             # Keep the already scheduled direction if the latest feed check fails.
             log.exception("Pulse Supertrend refresh failed before live post for session %s signal %s", sid, idx)
-    if it.get("confirm_pressure"):
+    if it.get("confirm_pressure") and not it.get("pressure_done"):     # latest reading, as it posts
+        original = str(it["side"]).upper()
         side, buyers, report = await pressure_check(context, it)
         log.info("Pressure check session %s signal %s %s: %s", sid, idx, it["pair"], report)
+        post_at = datetime.fromisoformat(it["entry"]) - timedelta(seconds=SIGNAL_LEAD)
+        live.update_item(sid, idx, side=side, buy_pct=buyers, pressure_done=True, checked_side=original,
+                         pressure_report=report, post_at=post_at.isoformat())
+        it = live.item(sid, idx)
+        if (post_at - signals.now_feed()).total_seconds() > 1:
+            schedule_live(context.application, sid, idx)
+            return
+    if it.get("pressure_done"):
         try:
+            buyers, side, original = it.get("buy_pct"), str(it["side"]).upper(), it.get("checked_side")
             if buyers is None:                      # nothing to show members: tell the owner only
-                await context.bot.send_message(sess["user_id"], f"🔎 Pressure check · {it['name']}: {report}")
+                await context.bot.send_message(
+                    sess["user_id"], f"🔎 Pressure check · {it['name']}: {it.get('pressure_report')}")
             else:
-                original = str(it["side"]).upper()
                 result = (f"🔄 FLIPPED  {original} → {side}" if side != original
                           else f"✅ DIRECTION  {side} (unchanged)")
                 await context.bot.send_message(
@@ -1574,8 +1581,6 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     f"🟢 Buyers {buyers}%  ·  🔴 Sellers {100 - buyers}%\n{result}\n{signals.LINE}")
         except Exception:
             log.warning("Couldn't send the pressure check for session %s", sid, exc_info=True)
-        live.update_item(sid, idx, side=side, buy_pct=buyers)
-        it = live.item(sid, idx)                     # post the final direction and percentages
 
     if (sess.get("meta") or {}).get("trend_check") and not it.get("falcon_scan"):
         if await against_trend(context, sess, it):
@@ -2072,13 +2077,14 @@ async def check(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def raw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Show raw API output so you can verify the real field names."""
     if not context.args:
-        await update.message.reply_text("Usage: /raw EURUSD_otc")
+        await update.message.reply_text("Usage: /raw EURUSD_otc   (add po for Pocket Option)")
         return
     session = context.application.bot_data["session"]
     pair = context.args[0]
+    broker = "pocket_option" if context.args[-1].lower() == "po" else "quotex"
     try:
-        c = await feed.api_get(session, "/candles", pair=pair, count=2)
-        t = await feed.api_get(session, "/tick", pair=pair)
+        c = await feed.api_get(session, "/candles", broker=broker, pair=pair, count=2)
+        t = await feed.api_get(session, "/tick", broker=broker, pair=pair)
         await update.message.reply_text(
             "CANDLES:\n" + json.dumps(c, indent=1)[:1800] +
             "\n\nTICK:\n" + json.dumps(t, indent=1)[:1800]
@@ -2737,7 +2743,7 @@ LIVE_CATEGORIES = (("currencies", "💱 Currencies"), ("crypto", "🪙 Crypto"),
                    ("stocks", "📈 Stocks"), ("indices", "📊 Indices"))
 
 
-FALCON_REFRESH_MINUTES = int(os.getenv("FALCON_REFRESH_MINUTES", "30"))
+FALCON_REFRESH_MINUTES = int(os.getenv("FALCON_REFRESH_MINUTES", "10"))
 _falcon_cache: dict[int, dict] = {}      # session id -> {"built", "running", "done", "total", "pairs"}
 
 
@@ -2748,7 +2754,8 @@ def falcon_trend(frame):
 
 def ensure_falcon_backtest(context, sid: int, meta: dict) -> dict:
     """Start (or refresh) the background backtest of every pair in this Falcon Eye session."""
-    cache = _falcon_cache.setdefault(sid, {"built": None, "running": False, "done": 0, "total": 0, "pairs": {}})
+    cache = _falcon_cache.setdefault(sid, {"built": None, "running": False, "done": 0, "total": 0,
+                                        "pairs": {}, "pro": {}, "heat": {}})
     due = cache["built"] is None or time.monotonic() - cache["built"] > FALCON_REFRESH_MINUTES * 60
     if not cache["running"] and due:
         cache.update(running=True, done=0)
@@ -2756,19 +2763,59 @@ def ensure_falcon_backtest(context, sid: int, meta: dict) -> dict:
     return cache
 
 
+def heat_sides(broker: str, pair: str, frame, results) -> pd.Series:
+    """Auto Heatmap replayed candle by candle over the test hour: +1 CALL, -1 PUT, 0 none."""
+    directory = backtest.PO_DATA_DIR if broker == "pocket_option" else backtest.DATA_DIR
+    history = backtest.load_store(pair, directory)
+    data = pd.concat([history, frame]) if history is not None else frame.copy()
+    data = data[~data.index.duplicated(keep="last")].sort_index()
+    data["dir"] = (data.close > data.open).astype(int) - (data.close < data.open).astype(int)
+    sides = {}
+    for stamp in data.index[-75:]:
+        match = heat_backtests.current_setup(data.loc[:stamp].tail(20160), results, forming=False)
+        sides[stamp] = 0 if not match else 1 if match[0] == "CALL" else -1
+    return pd.Series(sides)
+
+
+async def pro_candidates(session, broker: str, pair: str, min_payout) -> dict:
+    """Pro Scan setups (80%+ on 5+ samples of its own history) for the next minutes, by entry time."""
+    start = next_entry_minute(signals.now_feed())
+    _, found, _ = await signals.generate_future(
+        session, pairs=[pair], broker=broker, min_payout=max(80, min_payout or 80), strategy_mode=("trend", "time"),
+        window=(start, start + timedelta(minutes=FALCON_REFRESH_MINUTES + 10)), all_candidates=True)
+    best: dict = {}
+    for c in found:
+        if c.model_score >= falcon_backtest.MIN_WIN_MTG * 100 and c.oos_n >= falcon_backtest.MIN_TRADES:
+            key = datetime.fromisoformat(c.entry)
+            if key not in best or (c.model_score, c.oos_n) > (best[key][1], best[key][2]):
+                best[key] = (c.side, c.model_score, c.oos_n)
+    return best
+
+
 async def build_falcon_backtest(context, sid: int, meta: dict, cache: dict) -> None:
-    """Backtest all pairs at the selected payout; a pair can be scanned as soon as its own test is done."""
+    """Test all pairs at the selected payout; a pair can be scanned as soon as its own test is done."""
     try:
         session, broker = context.application.bot_data["session"], meta["broker"]
-        hours = falcon_backtest.PERIODS[meta.get("falcon_period", "1d")][1]
         use_trend, gap = bool(meta.get("trend_check")), entry_gap(meta)
         markets = await feed.get_open_markets(session, broker)
         pairs = [m["symbol"] for m in live_market_pairs(markets, meta)]
         cache["total"] = len(pairs)
+        try:
+            heat = (await asyncio.to_thread(heat_backtests.load)).get(broker, {})
+        except Exception:
+            log.warning("Falcon: no Auto Heatmap results", exc_info=True)
+            heat = {}
 
-        def test(frame):              # one table for every distance the entry window can produce
+        def test(pair, frame):        # one table for every distance the entry window can produce
+            extra, results = {}, heat.get(pair, {})
+            if results.get("status") == "complete":
+                cache["heat"][pair] = results.get("results", [])
+                try:
+                    extra["Auto Heatmap"] = heat_sides(broker, pair, frame, cache["heat"][pair])
+                except Exception:
+                    log.warning("Falcon: heatmap replay failed for %s", pair, exc_info=True)
             return {lead: falcon_backtest.strong_setups(
-                        falcon_backtest.run(frame, falcon_trend, hours, lead), hours, use_trend)
+                        falcon_backtest.run(frame, falcon_trend, lead, extra), use_trend)
                     for lead in range(2, gap + 2)}
 
         for pair in pairs:
@@ -2777,21 +2824,53 @@ async def build_falcon_backtest(context, sid: int, meta: dict, cache: dict) -> N
                 _falcon_cache.pop(sid, None)
                 return
             try:
-                frame = await asyncio.wait_for(
-                    signals.load_history(session, pair, max(1, math.ceil(hours / 24)), broker), 90)
-                tables = {} if frame is None or frame.empty else await asyncio.to_thread(test, frame)
+                frame = await asyncio.wait_for(signals.load_history(session, pair, 1, broker), 90)
+                tables = {} if frame is None or frame.empty else await asyncio.to_thread(test, pair, frame)
                 cache["pairs"][pair] = tables if any(tables.values()) else {}
             except Exception:
                 log.warning("Falcon backtest failed for %s", pair, exc_info=True)
+            try:
+                cache["pro"][pair] = await asyncio.wait_for(
+                    pro_candidates(session, broker, pair, meta.get("min_payout")), 90)
+            except Exception:
+                log.warning("Falcon: Pro Scan history failed for %s", pair, exc_info=True)
             cache["done"] += 1
         cache["built"] = time.monotonic()
-        strong = sum(bool(v) for v in cache["pairs"].values())
-        log.info("Falcon backtest for session %s: %s of %s pairs have a strong setup", sid, strong, len(pairs))
+        log.info("Falcon session %s: %s of %s pairs passed the 1-hour test", sid,
+                 sum(bool(v) for v in cache["pairs"].values()), len(pairs))
     except Exception:
         log.exception("Falcon backtest build failed for session %s", sid)
         cache["built"] = time.monotonic() - FALCON_REFRESH_MINUTES * 60 + 60     # retry in a minute
     finally:
         cache["running"] = False
+
+
+def falcon_choose(cache: dict, broker: str, pair: str, frame, minute, entry, use_trend: bool):
+    """The strongest signal for this entry from the 1-hour setups or Pro Scan's history."""
+    side, setup = None, {}
+    tables = cache["pairs"].get(pair)
+    if tables:
+        extra = {}
+        if pair in cache["heat"]:
+            try:
+                match = evaluate_heat_candidate(broker, pair, frame[frame.index < minute], minute,
+                                                cache["heat"][pair])
+                if match:
+                    extra["Auto Heatmap"] = 1 if match[0] == "CALL" else -1
+            except Exception:
+                log.debug("Falcon: heatmap check failed for %s", pair, exc_info=True)
+        side, setup = falcon_backtest.pick(frame, minute, entry, tables, falcon_trend, use_trend, extra)
+        if side:
+            setup["period"] = "1 Hour"
+    pro = cache["pro"].get(pair, {}).get(entry)
+    if pro and use_trend:
+        now = falcon_trend(frame[frame.index < minute]).iloc[-1]
+        if (pro[0] == "CALL" and now < 0) or (pro[0] == "PUT" and now > 0):
+            pro = None
+    if pro and (not side or pro[1] > setup["win_mtg"]):
+        return pro[0], {"strategy": "Pro Scan", "pressure": False, "trades": pro[2], "win_mtg": round(pro[1]),
+                        "win_direct": None, "period": "History"}
+    return side, setup
 
 
 async def show_live_categories(q, context, state):
@@ -3073,15 +3152,6 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
             state.pop("scan_pairs", None)
             state.pop("heat_data", None)
             await show_live_strategies(q)
-    elif action == "falcon" and "min_payout" in state:
-        for key in ("pair_mode", "entry_window", "pro_window", "confirmations", "partial_minutes"):
-            state.pop(key, None)
-        state.update(scan_mode="falcon", pressure=False)
-        buttons = [btn(name, f"lsess:fbt:{key}", "primary") for key, (name, _) in falcon_backtest.PERIODS.items()]
-        await show(q, "🦅 Falcon Eye Scan · choose the backtest period\n"
-                      "Every pair at your payout is tested on it after the session starts.",
-                   InlineKeyboardMarkup([*[buttons[i:i + 3] for i in range(0, 9, 3)],
-                                         [btn("Back", "lsess:auto", "danger")]]))
     elif action == "bestheat" and "min_payout" in state:
         state.update(scan_mode="autoheat", pair_mode="heat_auto")
         for key in ("pressure", "pro_window", "entry_window", "partial_minutes"):
@@ -3142,12 +3212,14 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
                    InlineKeyboardMarkup([
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
             [btn("Back", "lsess:auto", "danger")]]))
-    elif (action == "pr" and "scan_mode" in state) or (action == "fbt" and state.get("scan_mode") == "falcon"):
-        if action == "fbt":
-            state["falcon_period"] = parts[2]
+    elif (action == "pr" and "scan_mode" in state) or (action == "falcon" and "min_payout" in state):
+        if action == "falcon":
+            for key in ("pair_mode", "entry_window", "pro_window", "confirmations", "partial_minutes"):
+                state.pop(key, None)
+            state.update(scan_mode="falcon", pressure=False)
         else:
             state["pressure"] = parts[2] == "on" and state["scan_mode"] != "falcon"
-        back = (f"lsess:{state['scan_mode']}" if state["scan_mode"] in ("deep", "micro", "falcon") else
+        back = (f"lsess:{state['scan_mode']}" if state["scan_mode"] in ("deep", "micro") else
                 f"lsess:confirm:{state['confirmations']}" if state["scan_mode"] == "advance" and
                 state.get("confirmations") in (3, 4, 5) else "lsess:auto")
         def gap_button(n, name):                 # 1 = no gap: the next candle
@@ -3329,7 +3401,8 @@ LIVE_MIN_SAMPLES = 5        # so that 1 of 1 cannot count as 100%
 LIVE_GAP_MINUTES = 3        # minimum time between two entries
 LIVE_HORIZON_MINUTES = 3    # a setup must start within this many minutes of the earliest free one
 PRESSURE_SECONDS = 5        # how often a waiting signal's direction is re-read
-POST_LEAD = max(int(os.getenv("LIVE_PRESSURE_POST_LEAD", "30")), live.LATE_GRACE + 10)  # post this long before entry
+SIGNAL_LEAD = 37             # start sending here, so it lands in the channel about 35 s before entry
+POST_LEAD = SIGNAL_LEAD
 STRONG_MIN_NOTICE = max(int(os.getenv("LIVE_STRONG_MIN_NOTICE", "20")), live.LATE_GRACE + 5)  # seconds
 _auto_scan_locks: dict[int, asyncio.Lock] = {}
 
@@ -3472,8 +3545,8 @@ async def queue_best_setup(context, sid, pool, pulse_pair: str | None = None,
         for idx in live.append_signals(sid, [replace(best)]):
             live.update_item(sid, idx, setup="+".join(names), history_n=best.oos_n if score[0] else 0,
                              original_side=best.side, flipped=False, pressure_only=True, pulse_only=not score[0],
-                             use_pressure=pressure_on(sess["meta"]),
-                             post_at=(entry - timedelta(seconds=POST_LEAD)).isoformat())
+                             use_pressure=False, confirm_pressure=pressure_on(sess["meta"]),
+                             post_at=(entry - timedelta(seconds=SIGNAL_LEAD)).isoformat())
             schedule_live(context.application, sid, idx)
             await live_scan_progress(context.bot, sid, 100,
                                      f"Next signal queued for {signals.feed_to_display(entry):%H:%M}. "
@@ -3745,8 +3818,7 @@ async def best_heat_live_scan(context, sid, meta):
     for idx in live.append_signals(sid, [signal]):
         wait = bool(meta.get("pressure"))
         live.update_item(sid, idx, auto_heat_scan=True, tested_setting=setting, confirm_pressure=wait,
-                         post_at=(entry - timedelta(seconds=TIMED_POST_LEAD) if wait
-                                  else signals.now_feed()).isoformat())
+                         post_at=(entry - timedelta(seconds=SIGNAL_LEAD)).isoformat())
         schedule_live(context.application, sid, idx)
         await live_scan_progress(context.bot, sid, 100, f"Next signal queued for {signals.feed_to_display(entry):%H:%M}. "
                                  + ("Pressure is checked before it posts." if wait else "Waiting for its result."))
@@ -3772,7 +3844,6 @@ async def finish_timed_progress(bot, sid, detail):
 
 
 TIMED_GAP_MINUTES = max(1, int(os.getenv("LIVE_TIMED_GAP_MINUTES", "3")))   # entries at :00, :03, :06 ...
-TIMED_POST_LEAD = 45        # with pressure ON: check and post this many seconds before entry
 
 
 def entry_gap(meta: dict) -> int:
@@ -3788,6 +3859,15 @@ def grid_entry(next_open: datetime, gap: int) -> datetime:
 FLIP_PRESSURE_PERCENT = int(os.getenv("LIVE_FLIP_PRESSURE", "65"))   # opposite pressure needed to flip
 
 
+async def forming_candle(session, broker: str, pair: str):
+    """The running M1 candle from /tick (/candles only returns closed ones). None if missing or stale."""
+    tick = await feed.api_get(session, "/tick", broker=broker, pair=pair)
+    candle = (tick or {}).get("forming")
+    if not candle or float(tick.get("age_seconds") or 0) > 5 or not 0 <= tick["epoch"] - candle["epoch"] < 60:
+        return None
+    return pd.Series({k: float(candle[k]) for k in ("open", "high", "low", "close")})
+
+
 async def pressure_check(context, it: dict) -> tuple[str, int | None, str]:
     """(direction to post, buyer %, what was seen) for an Advance, Deep or Heatmap signal about to post.
 
@@ -3795,17 +3875,24 @@ async def pressure_check(context, it: dict) -> tuple[str, int | None, str]:
     is no candle data, the original direction is kept."""
     side = str(it["side"]).upper()
     try:
-        frame, minute = await asyncio.wait_for(candle_frame(context.application.bot_data["session"],
-                                                            it.get("broker", "quotex"), it["pair"]), 8)
+        session, broker = context.application.bot_data["session"], it.get("broker", "quotex")
+        current = signals.now_feed().replace(second=0, microsecond=0)
+        wanted = datetime.fromisoformat(it["entry"]) - timedelta(minutes=1)    # running as the signal posts
+        candle = None
+        if wanted >= current:
+            candle = await asyncio.wait_for(forming_candle(session, broker, it["pair"]), 3)
+        if candle is None:                     # already closed, or no fresh tick: last closed candle
+            frame, minute = await asyncio.wait_for(candle_frame(session, broker, it["pair"]), 3)
+            if frame is not None:
+                back = max(current - wanted, timedelta(minutes=1))
+                stamp = minute - back
+                if stamp in frame.index:
+                    candle = frame.loc[[stamp]].iloc[-1]
         buyers = None
-        for stamp in (minute, minute - pd.Timedelta(minutes=1)):   # closed candle only if no running one
-            if frame is None or stamp not in frame.index:
-                continue
-            candle = frame.loc[[stamp]].iloc[-1]
+        if candle is not None:
             span = float(candle["high"] - candle["low"])
             if span > 0:
                 buyers = round(100 * float(candle["close"] - candle["low"]) / span)
-                break
     except Exception as exc:
         log.warning("Pressure check failed for %s: %r", it["pair"], exc)
         return side, None, f"pressure check failed ({type(exc).__name__}) → original {side} kept"
@@ -3839,7 +3926,7 @@ async def timed_live_scan(context, sid, meta):
         pairs = sorted(pairs, key=lambda item: item["symbol"])
     if not pairs or (next_open - signals.now_feed()).total_seconds() < 40:
         return
-    tables = ensure_falcon_backtest(context, sid, meta)["pairs"] if falcon else {}
+    tested_pairs = ensure_falcon_backtest(context, sid, meta) if falcon else {}
     cursor = meta.get("cursor", 0) % len(pairs)
     for _ in range(len(pairs)):
         remaining = (next_open - signals.now_feed()).total_seconds() - 40
@@ -3853,7 +3940,7 @@ async def timed_live_scan(context, sid, meta):
         timed_pair_progress(context.bot, sid, market["symbol"], number, len(pairs))
         cursor = (cursor + 1) % len(pairs)
         live.update_session_meta(sid, cursor=cursor)
-        if falcon and not tables.get(market["symbol"]):
+        if falcon and not (tested_pairs["pairs"].get(market["symbol"]) or tested_pairs["pro"].get(market["symbol"])):
             continue                 # backtest not passed (or not finished) for this pair: next one
         try:
             frame, minute = await asyncio.wait_for(
@@ -3863,10 +3950,8 @@ async def timed_live_scan(context, sid, meta):
             tested = {}
             if falcon:                       # off the event loop: it replays an hour of candles
                 side, tested = await asyncio.to_thread(
-                    falcon_backtest.pick, frame, minute, entry, _falcon_cache[sid]["pairs"][market["symbol"]],
-                    falcon_trend, bool(meta.get("trend_check")))
-                if side:
-                    tested["period"] = falcon_backtest.PERIODS[meta.get("falcon_period", "1d")][0]
+                    falcon_choose, tested_pairs, broker, market["symbol"], frame, minute, entry,
+                    bool(meta.get("trend_check")))
                 votes = {}
             elif micro:
                 side, green, red = micro_scan.evaluate(frame, minute)
@@ -3891,8 +3976,7 @@ async def timed_live_scan(context, sid, meta):
         for idx in live.append_signals(sid, [signal]):
             live.update_item(sid, idx, **({"falcon_scan": True, "falcon_setup": tested} if falcon else {"micro_scan": True} if micro else {"deep_scan": True} if deep else {"advance_scan": True}),
                              confirm_pressure=bool(meta.get("pressure")), indicator_votes=votes,
-                             post_at=(entry - timedelta(seconds=TIMED_POST_LEAD) if meta.get("pressure")
-                                      else signals.now_feed()).isoformat())
+                             post_at=(entry - timedelta(seconds=SIGNAL_LEAD)).isoformat())
             schedule_live(context.application, sid, idx)
             note = ("Pressure is checked before it posts." if meta.get("pressure")
                     else f"{scan_name(meta)} is waiting for its result.")
@@ -5023,7 +5107,7 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(button, pattern=r"^adm:heat:(quotex|pocket_option):\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(
         mm_button, pattern=r"^mm:(menu|set:(falcon|martingale|fibonacci|dalembert|kelly|masaniello)|masa:(trades|wins|bank):(up|down)):(live|future|confirm)$"))
-    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|category|cat:(currencies|crypto|commodities|stocks|indices|all)|catgo|fbt:(1h|3h|6h|12h|1d|3d|5d|7d|14d)|auto|bestheat|ai|pro|advance|deep|micro|falcon|confirm:(3|4|5)|pr:(on|off)|win:(3|4|5|6)|gap:(1|3|4|5|6)|report:(0|15|30|60)|msg:(chart|text)|mtgp:(on|off)|trend:(on|off)|go)$"))
+    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|category|cat:(currencies|crypto|commodities|stocks|indices|all)|catgo|auto|bestheat|ai|pro|advance|deep|micro|falcon|confirm:(3|4|5)|pr:(on|off)|win:(3|4|5|6)|gap:(1|3|4|5|6)|report:(0|15|30|60)|msg:(chart|text)|mtgp:(on|off)|trend:(on|off)|go)$"))
     app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|asel:(currencies|crypto|commodities|stocks|indices)|asset:sel|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|livepartial:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
