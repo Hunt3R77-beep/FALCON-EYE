@@ -38,6 +38,8 @@ import deep_scan
 import micro_scan
 import falcon_backtest
 import pair_filter
+import autotrade
+import signal_feed
 import supertrend  # noqa: E402
 import live  # noqa: E402
 import monitor  # noqa: E402
@@ -563,6 +565,7 @@ def admin_markup() -> InlineKeyboardMarkup:
         [btn("➕ Grant Access", "adm:grant", "success"), btn("➖ Revoke Access", "adm:revoke", "danger")],
         [maintenance_button],
         [btn("📉 Pair Stats", "adm:pairs", "primary")],
+        [btn("🤖 Auto Trade (demo)", "adm:auto", "primary")],
         [btn("📡 Feed / Socket Status", "adm:feed", "primary")],
         [btn("🩺 Diagnose Real Market", "adm:diag", "primary")],
         [btn("🔒 Toggle VIP-only", "adm:vip", "primary"), btn("📈 Backtest", "adm:bt", "primary")],
@@ -1673,6 +1676,8 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     check_advance_notice(it)
                     await context.bot.send_message(sess["channel_id"], caption)
             live.set_status(sid, idx, "sent")
+            if sess["user_id"] in accounts.ADMIN_IDS and not it.get("ignored"):   # owner's demo account only
+                context.application.create_task(autotrade.trade(context.bot, sid, idx, sess["user_id"]))
             if (sess.get("meta") or {}).get("mtg_check"):      # optional, chosen before Start
                 schedule_mtg_check(context.application, sid, idx, it)
         except AdvanceNoticeExpired:
@@ -4404,6 +4409,21 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show(q, admin_text(), admin_markup())
     elif data == "adm:pairs":
         await show(q, pair_filter.report(), ADMIN_BACK)
+    elif data == "adm:autoreal":
+        await show(q, "🔴 Trade with REAL money?\n\nSignals are not proven profitable and MTG doubles the "
+                      "stake after a loss. You can lose the money in the account.",
+                   InlineKeyboardMarkup([[btn("Yes, use REAL", "adm:autorealok", "danger")],
+                                         [btn("Cancel", "adm:auto", "primary")]]))
+    elif data in ("adm:auto", "adm:autotoggle", "adm:autodemo", "adm:autorealok"):
+        if data == "adm:autodemo":
+            autotrade.set_mode("PRACTICE")
+        elif data == "adm:autorealok":
+            autotrade.set_mode("REAL")
+        if data == "adm:autotoggle":
+            autotrade.toggle()
+        await show(q, autotrade.status(), InlineKeyboardMarkup(
+            [[btn("🟢 Demo", "adm:autodemo", "success"), btn("🔴 Real", "adm:autoreal", "danger")],
+             [btn("Turn ON / OFF", "adm:autotoggle", "primary")], [btn("Back", "adm", "danger")]]))
     elif data == "adm:restart":
         await show(q, "♻️ Restart the bot?\nIt goes offline for a short time. Live sessions resume after it starts.",
                    InlineKeyboardMarkup([[btn("Yes, restart", "adm:restartok", "danger"), btn("Cancel", "adm", "primary")]]))
@@ -5016,7 +5036,36 @@ async def pair_shadow_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         log.warning("Couldn't score held-back signals", exc_info=True)
 
 
+async def qxcode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/qxcode 123456 : the login code Quotex emailed to the owner."""
+    user = update.effective_user
+    if not user or user.id not in accounts.ADMIN_IDS or update.effective_chat.id != user.id or not context.args:
+        return
+    ok = autotrade.give_code(context.args[0])
+    await update.message.reply_text("Code received." if ok else "No login is waiting for a code.")
+
+
+async def companion_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/companion : a personal key that links the user's companion app to their own live sessions."""
+    user = update.effective_user
+    if not user or update.effective_chat.id != user.id or not accounts.has_access(user.id):
+        await update.effective_message.reply_text("Use this in your private bot chat with an active subscription.")
+        return
+    if not signal_feed.ENABLED:
+        await update.effective_message.reply_text("The companion app is not switched on yet. Ask the owner.")
+        return
+    address = os.getenv("SIGNAL_FEED_URL", "(ask the owner for the address)")
+    await update.effective_message.reply_text(
+        f"🔑 Your companion app details\n\nAddress: {address}\nKey: {signal_feed.new_key(user.id)}\n\n"
+        "Keep the key private. Send /companion again to replace it.\n"
+        "Never send your Quotex password to this bot or to anyone.", protect_content=True)
+
+
 async def post_init(app: Application) -> None:
+    try:                                   # read-only signals for client companion apps
+        await signal_feed.start()
+    except Exception:
+        log.exception("Signal feed could not start")
     app.bot_data["session"] = aiohttp.ClientSession()
     asyncio.create_task(compress_candle_stores(), name="candle-store-compression")
     if app.job_queue:
@@ -5246,7 +5295,7 @@ def main() -> None:
     app.add_handler(TypeHandler(Update, maintenance_gate), group=-1)
     for name, fn in [("start", start), ("markets", markets_cmd), ("watch", watch),
                      ("unwatch", unwatch), ("watchall", watchall), ("unwatchall", unwatchall),
-                     ("list", list_cmd), ("check", check), ("raw", raw), ("help", help_cmd),
+                     ("list", list_cmd), ("check", check), ("raw", raw), ("help", help_cmd), ("qxcode", qxcode_cmd), ("companion", companion_cmd),
                      ("grant", grant_cmd), ("revoke", revoke_cmd), ("subs", subs_cmd),
                      ("connect", connect_cmd), ("disconnect", disconnect_cmd), ("backtest", backtest_cmd), ("diag", diag_cmd)]:
         app.add_handler(CommandHandler(name, fn))
