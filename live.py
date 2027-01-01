@@ -14,6 +14,7 @@ LIVE_DB = storage.file_path("LIVE_DB", "live_db.json")
 LEAD_SECONDS = int(os.getenv("LIVE_LEAD_SECONDS", "60"))   # post this long BEFORE the entry candle opens
 LATE_GRACE = int(os.getenv("LIVE_LATE_GRACE", "15"))       # missed post time: still send if entry is >= this far away
 KEEP_DAYS = 7
+OWNER = os.getenv("OWNER_HANDLE", "@FALCONTRAD3R")
 BREAK_AFTER_LOSSES = int(os.getenv("LIVE_BREAK_AFTER_LOSSES", "2"))   # back-to-back losses that start a break
 BREAK_MINUTES = int(os.getenv("LIVE_BREAK_MINUTES", "15"))
 PAIR_LOCK_MINUTES = int(os.getenv("LIVE_PAIR_LOCK_MINUTES", "30"))    # a losing pair is skipped this long
@@ -338,7 +339,7 @@ def format_result(it: dict, sess: dict, mm_lines: list[str] | None = None) -> st
               f"🎯 WIN RATE  {_rate(t['wins'], t['wins'] + t['losses'])}", *session_run_lines(sess)]
     if mm_lines:
         lines += [signals.LINE, "💰 FALCON MM · NEXT TRADE", *mm_lines]
-    lines.append(f"🕊 {signals.BOT_NAME}")
+    lines += [f"👤 Owner: {OWNER}", f"🕊 {signals.BOT_NAME}"]
     return "\n".join(lines)
 
 
@@ -449,7 +450,7 @@ def format_message(it: dict, sess: dict | None = None) -> str:
         return "\n".join(["⚠️ AVOID SIGNAL", signals.LINE, f"ASSET    {it['name'].upper()}",
                           f"PAYOUT   {float(it.get('payout') or 0):.0f}%",
                           f"ENTRY    {entry.strftime('%I:%M %p')} ({signals.tz_label()})",
-                          f"BROKER   {_broker_name(it)}", "Payout below 80%", signals.LINE, f"🕊 {signals.BOT_NAME}"])
+                          f"BROKER   {_broker_name(it)}", "Payout below 80%", signals.LINE, f"👤 Owner: {OWNER}", f"🕊 {signals.BOT_NAME}"])
     lines = ["👑 FALCON EYE SIGNAL", f"╔════════════════════════════╗",
              f"║  {icon}  {side}  {action}  ║", f"╚════════════════════════════╝",
              ("📥 ENTER AT THE TIME BELOW · 1-STEP MTG" if it.get("advance_scan") or it.get("deep_scan") or it.get("micro_scan")
@@ -475,5 +476,5 @@ def format_message(it: dict, sess: dict | None = None) -> str:
         lines.append(f"CONFIDENCE  {meta['conf']}%+")
     if signals.SHOW_STATS:
         lines += [signals.LINE, *meta.get("stats", [])]
-    lines += [signals.LINE, "⚠️ PLACE TRADE AT THE ENTRY TIME", f"🕊 {signals.BOT_NAME}"]
+    lines += [signals.LINE, "⚠️ PLACE TRADE AT THE ENTRY TIME", f"👤 Owner: {OWNER}", f"🕊 {signals.BOT_NAME}"]
     return "\n".join(lines)

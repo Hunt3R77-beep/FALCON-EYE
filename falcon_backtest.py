@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 import feed
+import supertrend
 
 HOURS = 1                                                       # the test period
 MIN_TRADES = int(os.getenv("FALCON_MIN_TRADES", "5"))
@@ -144,3 +145,40 @@ def pick(frame: pd.DataFrame | None, running: pd.Timestamp, entry, tables: dict,
         return ("CALL" if side == 1 else "PUT"), {"strategy": name, "pressure": pressure, "trades": n,
                                                   "win_mtg": total, "win_direct": direct}
     return None, {}
+
+
+def hour_stats(data: pd.DataFrame, sides: pd.Series, lead: int, pressure: bool, trend_check: bool,
+               flip_at: float = 0.65, min_body: float = 0.40) -> tuple[int, int, int]:
+    """(trades, direct wins, wins incl. MTG 1) of one strategy over the last hour, with the session's
+    own settings. `data` holds closed candles; `sides` is +1 CALL / -1 PUT / 0 on each decision candle."""
+    o, h, l, c = (data[k].astype(float).to_numpy() for k in ("open", "high", "low", "close"))
+    s = sides.reindex(data.index).fillna(0).to_numpy().astype(int)
+    span = h - l
+    safe = np.where(span > 0, span, 1.0)
+    if pressure:               # the same all-must-agree flip rule as the live pressure check
+        call = s == 1
+        buyers = (c - l) / safe
+        upper, lower = (h - np.maximum(o, c)) / safe, (np.minimum(o, c) - l) / safe
+        flip = ((s != 0) & (span > 0) & (np.where(call, 1 - buyers, buyers) >= flip_at - 1e-9)
+                & np.where(call, c < o, c > o) & (np.abs(c - o) / safe >= min_body - 1e-9)
+                & np.where(call, upper >= lower - 1e-9, lower >= upper - 1e-9))
+        s = np.where(flip, -s, s)
+    if trend_check:            # against the Supertrend colour, or too close to its line: no trade
+        st = supertrend.compute(data)
+        d, line = st["direction"].to_numpy(), st["line"].to_numpy()
+        prev = np.r_[c[0], c[:-1]]
+        atr = pd.Series(np.maximum.reduce([h - l, np.abs(h - prev), np.abs(l - prev)])).ewm(
+            alpha=1 / supertrend.PERIOD, adjust=False).mean().to_numpy()
+        gap = np.where(d > 0, l - line, line - h)
+        s = np.where((d != 0) & ((d == -s) | (gap <= supertrend.NEAR_ATR * atr)), 0, s)
+    times, minute = data.index.to_numpy(), np.timedelta64(1, "m")
+    n = len(data)
+    i = np.arange(max(0, n - lead - 1 - 60), n - lead - 1)
+    if not len(i):
+        return 0, 0, 0
+    entry = i + lead
+    colour = np.sign(c - o)
+    i = i[(s[i] != 0) & (colour[entry] != 0) & (times[entry] - times[i] == lead * minute)
+          & (times[entry + 1] - times[entry] == minute)]
+    direct = colour[i + lead] == s[i]
+    return len(i), int(direct.sum()), int((direct | (colour[i + lead + 1] == s[i])).sum())

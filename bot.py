@@ -1479,7 +1479,8 @@ async def mtg_direction_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             if candle is None:
                 await asyncio.sleep(1)
                 continue
-            pressure = candle_pressure(candle)
+            agrees, detail = candle_agrees(candle, side)
+            pressure = ("PUT" if side == "CALL" else "CALL") if agrees else side
             values = " ".join(f"{n[0].upper()} {float(candle[n]):.5f}" for n in ("open", "high", "low", "close"))
             report = f"pressure {pressure}, signal {side} ({values})"
             if pressure not in ("CALL", "PUT") or pressure == side:
@@ -1487,7 +1488,8 @@ async def mtg_direction_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 if signals.now_feed() < close:
                     await context.bot.send_message(
                         sess["channel_id"],
-                        f"🔎 MTG CHECK · {it['name'].upper()}\n✅ MTG stays {side} {'⬆️' if side == 'CALL' else '⬇️'}")
+                        f"🔎 MTG CHECK · {it['name'].upper()}\n{detail}\n"
+                        f"✅ MTG stays {side} {'⬆️' if side == 'CALL' else '⬇️'}")
             elif signals.now_feed() >= close:
                 report += " → too late, candle already closed"
             else:
@@ -1495,7 +1497,7 @@ async def mtg_direction_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 await context.bot.send_message(
                     sess["channel_id"],
                     f"🔄 MTG DIRECTION CHANGE\n{signals.LINE}\nASSET    {it['name'].upper()}\n"
-                    f"ENTRY    {side}\nMTG      {pressure} {arrow}\n"
+                    f"ENTRY    {side}\nMTG      {pressure} {arrow}\n{detail}\n"
                     f"TIME     {signals.feed_to_display(close):%H:%M}\n{signals.LINE}\n"
                     f"Only if the entry loses: take MTG as {pressure}.")
                 live.update_item(sid, idx, mtg_side=pressure)   # result is scored with the direction sent
@@ -1507,14 +1509,14 @@ async def mtg_direction_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     log.info("MTG check session %s signal %s %s: %s", sid, idx, it["pair"], report)
 
 
-async def current_trend(session, pair: str, broker: str) -> tuple[str | None, bool]:
-    """(1-minute Supertrend direction, whether the running candle was included).
+async def current_trend(session, pair: str, broker: str) -> tuple[str | None, bool, bool]:
+    """(1-minute Supertrend direction, candle close to the line, running candle included).
 
     /candles returns closed candles only, so the running one is added from /tick."""
     payload = await feed.api_get(session, "/candles", broker=broker, pair=pair, count=100)
     frame = feed.parse_candles(payload, broker)
     if frame is None or frame.empty:
-        return None, False
+        return None, False, False
     included = False
     try:
         running = await forming_candle(session, broker, pair)
@@ -1523,27 +1525,34 @@ async def current_trend(session, pair: str, broker: str) -> tuple[str | None, bo
             frame, included = pd.concat([frame, row]), True
     except Exception as exc:
         log.warning("Trend check: no running candle for %s: %r", pair, exc)
-    return supertrend.side(frame.sort_index()), included
+    return (*supertrend.state(frame.sort_index()), included)
 
 
 async def against_trend(context, sess: dict, it: dict) -> bool:
-    """Trend Check ON: skip a signal that goes against the 1-minute Supertrend. Tells the owner."""
+    """Trend Check ON: skip a signal that goes against the 1-minute Supertrend. Tells the channel."""
     side = str(it["side"]).upper()
     try:
-        trend, running = await asyncio.wait_for(current_trend(
+        trend, near, running = await asyncio.wait_for(current_trend(
             context.application.bot_data["session"], it["pair"], it.get("broker", "quotex")), 5)
     except Exception as exc:
         log.warning("Trend check failed for %s: %r", it["pair"], exc)
-        trend, running = None, False
-    skip = trend is not None and trend != side
+        trend, near, running = None, False, False
+    skip = trend is not None and (trend != side or near)
     note = ("trend could not be read → posted" if trend is None else
             f"signal {side}, Supertrend {'🟢 GREEN' if trend == 'CALL' else '🔴 RED'}{'' if running else ' (closed candles only)'} "
-            f"→ {'skipped' if skip else 'posted'}")
+            f"{'near the line ' if near else ''}→ {'skipped' if skip else 'posted'}")
     log.info("Trend check %s: %s", it["pair"], note)
-    try:
-        await context.bot.send_message(sess["user_id"], f"📈 Trend check · {it['name']}: {note}")
-    except Exception:
-        log.warning("Couldn't send the trend note", exc_info=True)
+    if trend is not None:                                   # channel only; an unread trend is just logged
+        colour = "🟢 GREEN" if trend == "CALL" else "🔴 RED"
+        reason = "against trend" if trend != side else "candle too close to Supertrend line"
+        verdict = f"❌ {side} signal skipped ({reason})" if skip else f"✅ {side} signal confirmed"
+        try:
+            await context.bot.send_message(
+                sess["channel_id"],
+                f"📈 TREND CHECK\n{signals.LINE}\nASSET    {it['name'].upper()}\n"
+                f"SUPERTREND  {colour}\n{verdict}\n{signals.LINE}")
+        except Exception:
+            log.warning("Couldn't send the trend check", exc_info=True)
     return skip
 
 
@@ -1584,12 +1593,13 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         log.info("Pressure check session %s signal %s %s: %s", sid, idx, it["pair"], report)
         post_at = datetime.fromisoformat(it["entry"]) - timedelta(seconds=SIGNAL_LEAD)
         live.update_item(sid, idx, side=side, buy_pct=buyers, pressure_done=True, checked_side=original,
-                         pressure_report=report, post_at=post_at.isoformat())
+                         pressure_report=report, post_at=post_at.isoformat(),
+                         candle_detail=it.get("candle_detail"))
         it = live.item(sid, idx)
         if (post_at - signals.now_feed()).total_seconds() > 1:
             schedule_live(context.application, sid, idx)
             return
-    if (sess.get("meta") or {}).get("trend_check") and not it.get("falcon_scan"):
+    if (sess.get("meta") or {}).get("trend_check"):
         if await against_trend(context, sess, it):
             live.set_status(sid, idx, "cancelled")   # scanning carries on for the next slot
             return
@@ -1605,7 +1615,8 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 await context.bot.send_message(
                     sess["channel_id"],
                     f"🔎 PRESSURE CHECK\n{signals.LINE}\nASSET    {it['name'].upper()}\n"
-                    f"🟢 Buyers {buyers}%  ·  🔴 Sellers {100 - buyers}%\n{result}\n{signals.LINE}")
+                    f"🟢 Buyers {buyers}%  ·  🔴 Sellers {100 - buyers}%\n"
+                    f"{it.get('candle_detail') or ''}\n{result}\n{signals.LINE}")
         except Exception:
             log.warning("Couldn't send the pressure check for session %s", sid, exc_info=True)
 
@@ -1860,7 +1871,8 @@ async def finish_check(tg_bot, sid: int) -> None:
 
 
 def dash(user) -> str:
-    return accounts.dashboard_text(user.id, user.full_name or "Trader", BOT_NAME)
+    return (accounts.dashboard_text(user.id, user.full_name or "Trader", BOT_NAME)
+            + f"\n\n👤 Owner: {live.OWNER}")
 
 
 async def guard(update: Update) -> bool:
@@ -2908,6 +2920,48 @@ def falcon_choose(cache: dict, broker: str, pair: str, frame, minute, entry, use
     return side, setup
 
 
+HOUR_TEST = os.getenv("LIVE_HOUR_TEST", "1") != "0"
+
+
+async def hour_test(context, meta: dict, pair: str, entry, name: str, heat_results=None) -> dict | None:
+    """Last hour of this strategy on this pair with the session's settings. None if under 80% with MTG."""
+    try:
+        broker = meta["broker"]
+        frame, minute = await asyncio.wait_for(
+            candle_frame(context.application.bot_data["session"], broker, pair, 220), 4)
+        if frame is None:
+            return None
+
+        def replay():
+            data = frame[frame.index < minute][["open", "high", "low", "close"]].astype(float).dropna().sort_index()
+            if len(data) < 100:
+                return None
+            lead = int((pd.Timestamp(entry) - data.index[-1]) / pd.Timedelta(minutes=1))
+            if heat_results is not None:
+                sides = heat_sides(broker, pair, data, heat_results)
+            else:
+                trend = falcon_trend(data)
+                sides = pd.Series(falcon_backtest.directions(data, trend)[name], index=data.index)
+            return falcon_backtest.hour_stats(data, sides, lead, bool(meta.get("pressure")),
+                                              bool(meta.get("trend_check")), FLIP_PRESSURE_PERCENT / 100,
+                                              FLIP_MIN_BODY)
+
+        stats = await asyncio.wait_for(asyncio.to_thread(replay), 8)
+    except Exception as exc:
+        log.warning("1-hour test failed for %s: %r", pair, exc)
+        return None
+    if not stats:
+        return None
+    n, direct, won = stats
+    passed = n >= falcon_backtest.MIN_TRADES and won / n >= falcon_backtest.MIN_WIN_MTG - 1e-9
+    log.info("1-hour test %s %s: %s trades, %s wins with MTG -> %s", name, pair, n, won,
+             "signal" if passed else "next pair")
+    if not passed:
+        return None
+    return {"strategy": name, "pressure": bool(meta.get("pressure")), "trades": n, "period": "1 Hour",
+            "win_mtg": round(100 * won / n), "win_direct": round(100 * direct / n)}
+
+
 async def show_live_categories(q, context, state):
     """Pair category, with how many open pairs match the broker, market and payout right now."""
     counts = None
@@ -3192,7 +3246,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         for key in ("pressure", "pro_window", "entry_window", "partial_minutes"):
             state.pop(key, None)
         await show(q, "Auto Heatmap · Best tested setup · pressure check\n"
-                   "ON: 65%+ pressure against the signal flips CALL/PUT before posting.\n"
+                   "ON: flips CALL/PUT when pressure, colour, body and wick all oppose it before posting.\n"
                    "OFF: the tested setup direction alone.",
                    InlineKeyboardMarkup([
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
@@ -3211,7 +3265,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         state.pop("confirmations", None)
         state.pop("partial_minutes", None)
         await show(q, f"{scan_name(state)} · Select pressure mode\n"
-                   "ON: 65%+ pressure against the signal flips CALL/PUT.\n"
+                   "ON: flips CALL/PUT when pressure, colour, body and wick all oppose it.\n"
                    "OFF uses the scan direction alone.",
                    InlineKeyboardMarkup([
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
@@ -3232,7 +3286,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         state["confirmations"] = int(parts[2])
         state.pop("pressure", None)
         await show(q, "Advance Scan · Select pressure mode\n"
-                   "ON: 65%+ pressure against the signal flips CALL/PUT.\n"
+                   "ON: flips CALL/PUT when pressure, colour, body and wick all oppose it.\n"
                    "OFF uses the scan direction alone.",
                    InlineKeyboardMarkup([
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
@@ -3572,12 +3626,19 @@ async def queue_best_setup(context, sid, pool, pulse_pair: str | None = None,
             except Exception as exc:
                 log.warning("Pulse check failed for %s: %r", best.pair, exc)
                 continue
+        tested = None
+        if HOUR_TEST and score[0] == 0:
+            tested = await hour_test(context, sess["meta"], best.pair, entry, "Fast")
+            if not tested:
+                continue
         current = live.get(sid)
         if not current or current["meta"].get("stopped") or has_queued_signal(current):
             return
         if entry < signals.now_feed() + timedelta(seconds=POST_LEAD):
             continue
         for idx in live.append_signals(sid, [replace(best)]):
+            if tested:
+                live.update_item(sid, idx, falcon_setup=tested)
             live.update_item(sid, idx, setup="+".join(names), history_n=best.oos_n if score[0] else 0,
                              original_side=best.side, flipped=False, pressure_only=True, pulse_only=not score[0],
                              use_pressure=False, confirm_pressure=pressure_on(sess["meta"]),
@@ -3847,12 +3908,25 @@ async def best_heat_live_scan(context, sid, meta):
     current = live.get(sid)
     if not current or current["meta"].get("stopped") or has_queued_signal(current) or awaiting_result(current):
         return
-    _, market, side, setting = max(candidates, key=lambda c: c[0])
+    tested = None
+    for _, market, side, setting in sorted(candidates, key=lambda c: c[0], reverse=True):
+        if not HOUR_TEST:
+            break
+        tested = await hour_test(context, meta, market["symbol"], entry, "Auto Heatmap",
+                                 saved[market["symbol"]].get("results", []))
+        if tested or (next_open - signals.now_feed()).total_seconds() < 40:
+            break
+    if (HOUR_TEST and not tested) or (next_open - signals.now_feed()).total_seconds() < 40:
+        return
+    current = live.get(sid)
+    if not current or current["meta"].get("stopped") or has_queued_signal(current) or awaiting_result(current):
+        return
     signal = signals.Signal(market["symbol"], entry.isoformat(), side, name=signals.pretty_name(market),
                             broker=broker, payout=signals._payout(market), strategy="autoheat")
     for idx in live.append_signals(sid, [signal]):
         wait = bool(meta.get("pressure"))
         live.update_item(sid, idx, auto_heat_scan=True, tested_setting=setting, confirm_pressure=wait,
+                         **({"falcon_setup": tested} if tested else {}),
                          post_at=(entry - timedelta(seconds=SIGNAL_LEAD)).isoformat())
         schedule_live(context.application, sid, idx)
         await live_scan_progress(context.bot, sid, 100, f"Next signal queued for {signals.feed_to_display(entry):%H:%M}. "
@@ -3904,6 +3978,28 @@ async def forming_candle(session, broker: str, pair: str):
                      name=pd.Timestamp(candle["time"]) if candle.get("time") else None)
 
 
+FLIP_MIN_BODY = float(os.getenv("LIVE_FLIP_MIN_BODY", "0.40"))   # body as a share of the candle's range
+
+
+def candle_agrees(candle, side: str) -> tuple[bool, str]:
+    """(flip it?, what the candle shows). Flipping needs ALL of these against the signal:
+    pressure of FLIP_PRESSURE_PERCENT or more, candle colour, a real body, and the longer wick on the
+    side the price was pushed back from (upper wick for a flip to PUT, lower wick for a flip to CALL)."""
+    o, h, l, c = (float(candle[k]) for k in ("open", "high", "low", "close"))
+    span = h - l
+    if span <= 0:
+        return False, "CANDLE   flat"
+    buyers = (c - l) / span
+    body, upper, lower = abs(c - o) / span, (h - max(o, c)) / span, (min(o, c) - l) / span
+    call = side == "CALL"
+    against = 1 - buyers if call else buyers
+    agrees = (against >= FLIP_PRESSURE_PERCENT / 100 - 1e-9 and (c < o if call else c > o)
+              and body >= FLIP_MIN_BODY - 1e-9 and (upper >= lower - 1e-9 if call else lower >= upper - 1e-9))
+    colour = "🟢 GREEN" if c > o else "🔴 RED" if c < o else "⚪ DOJI"
+    return agrees, (f"CANDLE   {colour} · Body {body * 100:.0f}%\n"
+                    f"WICKS    Upper {upper * 100:.0f}% · Lower {lower * 100:.0f}%")
+
+
 async def pressure_check(context, it: dict) -> tuple[str, int | None, str]:
     """(direction to post, buyer %, what was seen) for an Advance, Deep or Heatmap signal about to post.
 
@@ -3934,8 +4030,8 @@ async def pressure_check(context, it: dict) -> tuple[str, int | None, str]:
         return side, None, f"pressure check failed ({type(exc).__name__}) → original {side} kept"
     if buyers is None:
         return side, None, f"no usable candle from the feed → original {side} kept"
-    against = 100 - buyers if side == "CALL" else buyers
-    final = ("PUT" if side == "CALL" else "CALL") if against >= FLIP_PRESSURE_PERCENT else side
+    agrees, it["candle_detail"] = candle_agrees(candle, side)
+    final = ("PUT" if side == "CALL" else "CALL") if agrees else side
     outcome = f"flipped {side} → {final}" if final != side else f"{side} unchanged"
     return final, buyers, f"buyers {buyers}% / sellers {100 - buyers}% → {outcome}"
 
@@ -4000,6 +4096,11 @@ async def timed_live_scan(context, sid, meta):
             continue
         if not side:
             continue
+        if HOUR_TEST and not falcon:
+            name = "Micro Trend" if micro else "Deep" if deep else f"Advance {meta.get('confirmations', 3)}/5"
+            tested = await hour_test(context, meta, market["symbol"], entry, name)
+            if not tested:
+                continue                                  # not eligible: check the next pair
         if (next_open - signals.now_feed()).total_seconds() < 40:
             return
         current = live.get(sid)
@@ -4012,6 +4113,7 @@ async def timed_live_scan(context, sid, meta):
         for idx in live.append_signals(sid, [signal]):
             live.update_item(sid, idx, **({"falcon_scan": True, "falcon_setup": tested} if falcon else {"micro_scan": True} if micro else {"deep_scan": True} if deep else {"advance_scan": True}),
                              confirm_pressure=bool(meta.get("pressure")), indicator_votes=votes,
+                             **({"falcon_setup": tested} if tested else {}),
                              post_at=(entry - timedelta(seconds=SIGNAL_LEAD)).isoformat())
             schedule_live(context.application, sid, idx)
             note = ("Pressure is checked before it posts." if meta.get("pressure")

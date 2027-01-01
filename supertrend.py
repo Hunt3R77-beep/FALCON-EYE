@@ -6,6 +6,7 @@ import pandas as pd
 
 PERIOD = int(os.getenv("SUPERTREND_PERIOD", "10"))
 MULTIPLIER = float(os.getenv("SUPERTREND_MULTIPLIER", "3"))
+NEAR_ATR = float(os.getenv("SUPERTREND_NEAR_ATR", "0.5"))     # "close to the line": within this many ATRs
 
 
 def compute(frame: pd.DataFrame, period: int = PERIOD, multiplier: float = MULTIPLIER) -> pd.DataFrame:
@@ -38,9 +39,18 @@ def compute(frame: pd.DataFrame, period: int = PERIOD, multiplier: float = MULTI
     return pd.DataFrame({"line": line, "direction": direction}, index=frame.index)
 
 
-def side(frame: pd.DataFrame | None) -> str | None:
-    """CALL / PUT from the line colour on the latest candle."""
+def state(frame: pd.DataFrame | None) -> tuple[str | None, bool]:
+    """(CALL / PUT from the line colour, whether the latest candle is close to the line).
+
+    Close means the wick facing the line is within NEAR_ATR average candle ranges of it."""
     if frame is None or len(frame) < 40:
-        return None
-    value = int(compute(frame)["direction"].iloc[-1])
-    return "CALL" if value > 0 else "PUT" if value < 0 else None
+        return None, False
+    last = compute(frame).iloc[-1]
+    value = int(last["direction"])
+    if not value:
+        return None, False
+    high, low, close = (frame[k].astype(float) for k in ("high", "low", "close"))
+    atr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(
+        axis=1).ewm(alpha=1 / PERIOD, adjust=False).mean().iloc[-1]
+    gap = low.iloc[-1] - last["line"] if value > 0 else last["line"] - high.iloc[-1]
+    return ("CALL" if value > 0 else "PUT"), bool(gap <= NEAR_ATR * atr)
