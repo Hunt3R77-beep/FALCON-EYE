@@ -1214,27 +1214,26 @@ def top_falcons_text() -> str:
     ranked = []
     for uid, items in outcomes.items():
         codes = list(items.values())
-        wins = sum(code in ("WIN", "WIN1") for code in codes)
-        losses = sum(code in ("LOSS", "LOSS_TIE") for code in codes)
-        ties = sum(code in ("TIE", "DOJI") for code in codes)
+        wins = sum(code in ("WIN", "WIN1", "TIE", "DOJI", "LOSS_TIE") for code in codes)   # doji = win
+        losses = sum(code == "LOSS" for code in codes)
         total = len(codes)
         settled = wins + losses
-        pending = total - settled - ties
+        pending = total - settled
         rate = wins / settled * 100 if settled else 0.0
         record = user_records.get(uid, {})
         name = " ".join(str(record.get("name") or f"User {uid}").split())[:60]
         username = record.get("username")
         ranked.append({"uid": uid, "name": name, "username": username, "total": total,
-                       "wins": wins, "losses": losses, "ties": ties, "pending": pending, "rate": rate})
+                       "wins": wins, "losses": losses, "pending": pending, "rate": rate})
     ranked.sort(key=lambda row: (-row["wins"], -row["rate"], -row["total"], row["uid"]))
 
     lines = [f"🏆 TOP 10 FALCONS · {today:%Y-%m-%d}", LINE,
-             "Ranked by today's recorded wins · ties and pending signals shown separately."]
+             "Ranked by today's recorded wins · pending signals shown separately."]
     for rank, row in enumerate(ranked[:10], 1):
         username = "@" + row["username"] if row["username"] else "username not recorded yet"
         lines += [f"\n{rank}. 👻 {row['name']}  {username}",
                   f"📊 Total: {row['total']} · Win rate: {row['rate']:.1f}%",
-                  f"✅ Wins: {row['wins']} · ❌ Losses: {row['losses']} · 💢 Dojis: {row['ties']} · ⏳ Pending: {row['pending']}",
+                  f"✅ Wins: {row['wins']} · ❌ Losses: {row['losses']} · ⏳ Pending: {row['pending']}",
                   f"🆔 Telegram ID: {row['uid']}"]
     if not ranked:
         lines += ["\nNo recorded signals for today yet."]
@@ -1599,6 +1598,7 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         if (post_at - signals.now_feed()).total_seconds() > 1:
             schedule_live(context.application, sid, idx)
             return
+    await update_banner(context.bot, sid, hide=True)
     if (sess.get("meta") or {}).get("trend_check"):
         if await against_trend(context, sess, it):
             live.set_status(sid, idx, "cancelled")   # scanning carries on for the next slot
@@ -1757,6 +1757,7 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         db[str(sid)]["items"][idx].update({k: it.get(k) for k in
                                            ("entry_price", "result_open", "price_open", "price_close")})
         live._save(db)
+    _banner_hold[sid] = time.monotonic() + 40
     live.set_result(sid, idx, code)
     live.register_result(sid, idx, code)             # pair lock / loss break
     try:
@@ -1810,6 +1811,7 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:
             pass
     await finish_check(context.bot, sid)
+    _banner_hold.pop(sid, None)                      # result is up: scanning (and the banner) may return
     sess = live.get(sid)
     meta = (sess or {}).get("meta") or {}
     if meta.get("auto_session") and not meta.get("stopped"):
@@ -2777,6 +2779,8 @@ async def mm_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if where == "confirm":                       # back to the screen with the Start button
         mode = live_session_setup.get(q.message.chat_id, {}).get("message_mode")
         back = f"lsess:msg:{mode}" if mode else "lsess:start"
+        if mode == "chart":                      # straight back to the start screen, theme kept
+            back = f"lsess:theme:{live_session_setup[q.message.chat_id].get('chart_theme') or chart.DEFAULT_THEME}"
     else:
         back = "lsess:auto" if where == "live" else "future"
     rows.append([btn("Back", back, "danger")])
@@ -2960,6 +2964,13 @@ async def hour_test(context, meta: dict, pair: str, entry, name: str, heat_resul
         return None
     return {"strategy": name, "pressure": bool(meta.get("pressure")), "trades": n, "period": "1 Hour",
             "win_mtg": round(100 * won / n), "win_direct": round(100 * direct / n)}
+
+
+def theme_markup(prefix: str, back: str) -> InlineKeyboardMarkup:
+    """Chart image themes, two to a row."""
+    buttons = [btn(name, f"{prefix}:{key}", "primary") for key, (name, _) in chart.THEMES.items()]
+    return InlineKeyboardMarkup([*[buttons[i:i + 2] for i in range(0, len(buttons), 2)],
+                                 [btn("Back", back, "danger")]])
 
 
 async def show_live_categories(q, context, state):
@@ -3333,14 +3344,21 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         await show(q, "Select message mode for signals and results", InlineKeyboardMarkup([
             [btn("🖼 Chart image", "lsess:msg:chart", "primary"), btn("📝 Text only", "lsess:msg:text", "primary")],
             [btn("Back", "lsess:auto", "danger")]]))
-    elif action in ("msg", "mtgp", "trend") and "partial_minutes" in state and (action == "msg" or "message_mode" in state):
+    elif action == "msg" and parts[2] == "chart" and "partial_minutes" in state:
+        state["message_mode"] = "chart"
+        await show(q, "🎨 Choose the chart theme",
+                   theme_markup("lsess:theme", f"lsess:report:{state['partial_minutes']}"))
+    elif action in ("msg", "mtgp", "trend", "theme") and "partial_minutes" in state and (action == "msg" or "message_mode" in state):
         if action == "msg":
             state["message_mode"] = parts[2]
+        elif action == "theme":
+            state["chart_theme"] = parts[2]
         elif action == "trend":
             state["trend_check"] = parts[2] == "on"
         else:
             state["mtg_check"] = parts[2] == "on"
-        mode_label = "Chart image" if state["message_mode"] == "chart" else "Text only"
+        mode_label = ("Text only" if state["message_mode"] != "chart" else
+                      f"Chart image · {chart.THEMES[state.get('chart_theme') or chart.DEFAULT_THEME][0]}")
         mtg_on = state.get("mtg_check", False)
         trend_on = state.get("trend_check", False)
         await show(q, f"📡 {scan_name(state)} · {state['broker']} · {live_market_label(state)}\n"
@@ -3395,6 +3413,7 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def live_scan_progress(bot, sid, percent, detail):
+    _scan_percent[sid] = (max(0, min(100, int(percent))), time.monotonic())   # also drives the channel banner
     sess = live.get(sid)
     if not sess:
         return
@@ -3580,6 +3599,8 @@ SCAN_TIMEOUT_SECONDS = int(os.getenv("LIVE_SCAN_TIMEOUT_SECONDS", "300"))
 
 
 async def auto_live_session_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    if context.job.data and context.job.data.get("sid") is not None:
+        start_banner(context.application, context.job.data["sid"])
     if accounts.maintenance_mode():
         return
     sid = context.job.data["sid"]
@@ -3734,6 +3755,104 @@ async def break_timer_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if meta.get("stopped") or not until:
         live.update_session_meta(sid, break_until=None, break_message=None)
         context.job.schedule_removal()
+
+
+# ---- channel banner while the session is scanning: progress bar + animation -------------------------
+BANNER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "falcon_analyzing.mp4")
+BANNER_SECONDS = 5                       # edit interval; faster runs into Telegram's channel limits
+_banner_locks: dict[int, asyncio.Lock] = {}
+_banner_hold: dict[int, float] = {}      # session id -> do not show until (a result is being posted)
+_scan_percent: dict[int, tuple[int, float]] = {}
+_banner_file_id: str | None = None
+
+
+def banner_caption(sid: int, meta: dict) -> str:
+    percent, at = _scan_percent.get(sid, (0, -100.0))
+    if time.monotonic() - at > 20 or percent >= 100:       # no fresh figure from the scanner: keep it moving
+        percent = int(time.monotonic() * 4) % 90 + 5
+    filled = max(0, min(10, percent // 10))
+    return (f"🦅 FALCON EYE · AI SCANNING\n{'▰' * filled}{'▱' * (10 - filled)}  {percent}%\n"
+            f"🔎 {scan_name(meta)} is analyzing the market…")
+
+
+def banner_wanted(sid: int, sess: dict) -> bool:
+    meta = sess.get("meta") or {}
+    return bool(meta.get("auto_session") and not meta.get("stopped") and not live.break_until(meta)
+                and not has_queued_signal(sess) and not awaiting_result(sess)
+                and time.monotonic() >= _banner_hold.get(sid, 0))
+
+
+async def _send_banner(bot, channel_id, caption: str):
+    """Progress above, animation below. Falls back to plain text if the file can't be sent."""
+    global _banner_file_id
+    if not _banner_file_id and not os.path.exists(BANNER_FILE):
+        return await bot.send_message(channel_id, caption, disable_notification=True), False
+
+    async def send(**extra):
+        if _banner_file_id:
+            return await bot.send_animation(channel_id, _banner_file_id, caption=caption,
+                                            disable_notification=True, **extra)
+        with open(BANNER_FILE, "rb") as handle:
+            return await bot.send_animation(channel_id, handle, caption=caption, width=1280, height=400,
+                                            duration=3, disable_notification=True, **extra)
+
+    try:
+        message = await send(show_caption_above_media=True)
+    except TypeError:                                      # older python-telegram-bot
+        message = await send()
+    media = message.animation or message.document
+    if media:
+        _banner_file_id = media.file_id                    # upload once, reuse afterwards
+    return message, True
+
+
+async def update_banner(bot, sid: int, hide: bool = False) -> None:
+    async with _banner_locks.setdefault(sid, asyncio.Lock()):
+        sess = live.get(sid)
+        if not sess:
+            return
+        meta = sess.get("meta") or {}
+        message_id, channel = meta.get("banner_message"), sess["channel_id"]
+        try:
+            if hide or not banner_wanted(sid, sess):
+                if message_id:
+                    live.update_session_meta(sid, banner_message=None)
+                    await bot.delete_message(channel, message_id)
+                return
+            caption = banner_caption(sid, meta)
+            if not message_id:
+                message, is_media = await _send_banner(bot, channel, caption)
+                live.update_session_meta(sid, banner_message=message.message_id, banner_media=is_media)
+            elif meta.get("banner_media"):
+                try:
+                    await bot.edit_message_caption(chat_id=channel, message_id=message_id, caption=caption,
+                                                   show_caption_above_media=True)
+                except TypeError:
+                    await bot.edit_message_caption(chat_id=channel, message_id=message_id, caption=caption)
+            else:
+                await bot.edit_message_text(chat_id=channel, message_id=message_id, text=caption)
+        except BadRequest as exc:
+            if "not found" in str(exc).lower():             # removed by hand: send a new one next time
+                live.update_session_meta(sid, banner_message=None)
+            elif "not modified" not in str(exc).lower():
+                log.warning("Scan banner failed for session %s: %s", sid, exc)
+        except Exception:
+            log.warning("Scan banner failed for session %s", sid, exc_info=True)
+
+
+async def banner_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    sid = context.job.data["sid"]
+    await update_banner(context.bot, sid)
+    sess = live.get(sid)
+    if not sess or (sess.get("meta") or {}).get("stopped"):
+        context.job.schedule_removal()
+
+
+def start_banner(app, sid: int) -> None:
+    name = f"banner:{sid}"
+    if not app.job_queue.get_jobs_by_name(name):
+        app.job_queue.run_repeating(banner_job, interval=BANNER_SECONDS, first=3, data={"sid": sid}, name=name,
+                                    job_kwargs={"max_instances": 1, "coalesce": True})
 
 
 def start_break_timer(app, sid) -> None:
@@ -4479,16 +4598,25 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif data == "livecancel":
         live_preview.pop(chat_id, None)
         await show(q, dash(user), menu_for(user.id), parse_mode="HTML")
-    elif data.startswith("livemode:"):
+    elif data.startswith("livemode:") or data.startswith("livetheme:"):
         mode = data.split(":", 1)[1]
         pv = live_preview.get(chat_id)
-        if mode not in ("chart", "text") or not pv:
+        if data.startswith("livetheme:") and pv and mode in chart.THEMES:
+            pv["chart_theme"], mode = mode, "themed"
+        if mode == "chart" and pv:
+            pv["message_mode"] = "chart"
+            await show(q, "🎨 Choose the chart theme", theme_markup("livetheme", "livemode:text"))
+            return
+        if mode == "themed":
+            mode = "chart_ready"
+        if mode not in ("chart_ready", "text") or not pv:
             await show(q, "Paste a signal list first to choose its message mode.", BACK_HOME)
         else:
-            pv["message_mode"] = mode
+            pv["message_mode"] = "chart" if mode == "chart_ready" else mode
             channel = accounts.get(user.id).get("channel_title") or "your channel"
             preview, n_ok = live_preview_text(pv["sigs"], channel)
-            mode_label = "Chart image" if mode == "chart" else "Text only"
+            mode_label = ("Text only" if mode == "text" else
+                          f"Chart image · {chart.THEMES[pv.get('chart_theme') or chart.DEFAULT_THEME][0]}")
             rows = ([[btn(f"▶️ Start Live ({n_ok})", "livego", "success")]] if n_ok else []) + [
                 [btn("Chart image", "livemode:chart", "primary"), btn("Text only", "livemode:text", "primary")],
                 [btn("Cancel", "livecancel", "danger")],
@@ -4510,6 +4638,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 return
             session_meta = dict(pv["meta"])
             session_meta["message_mode"] = pv["message_mode"]
+            session_meta["chart_theme"] = pv.get("chart_theme")
             session_meta.update(progress_chat=chat_id, progress_message=q.message.message_id)
             source_list = matching_generated_list(user.id, ok)
             if source_list:
@@ -5256,8 +5385,8 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(button, pattern=r"^adm:heat:(quotex|pocket_option):\d+:\d+$"))
     app.add_handler(CallbackQueryHandler(
         mm_button, pattern=r"^mm:(menu|set:(falcon|martingale|fibonacci|dalembert|kelly|masaniello)|masa:(trades|wins|bank):(up|down)):(live|future|confirm)$"))
-    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|category|cat:(currencies|crypto|commodities|stocks|indices|all)|catgo|auto|bestheat|ai|pro|advance|deep|micro|falcon|confirm:(3|4|5)|pr:(on|off)|win:(3|4|5|6)|gap:(1|3|4|5|6)|report:(0|15|30|60)|msg:(chart|text)|mtgp:(on|off)|trend:(on|off)|go)$"))
-    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|asel:(currencies|crypto|commodities|stocks|indices)|asset:sel|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livestop:\d+|livepartial:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
+    app.add_handler(CallbackQueryHandler(live_session_button, pattern=r"^lsess:(start|locked|broker:(quotex|pocket_option)|market:(otc|real|both)|pairs|payout|heat:\d+|heatrefresh:\d+|pairmode:(auto|manual)|color:[gyrw]|addcolor:[gyrw]|pick:\d+|allpairs|clearpairs|pay:(0|70|75|80|90)|category|cat:(currencies|crypto|commodities|stocks|indices|all)|catgo|auto|bestheat|ai|pro|advance|deep|micro|falcon|confirm:(3|4|5)|pr:(on|off)|win:(3|4|5|6)|gap:(1|3|4|5|6)|report:(0|15|30|60)|msg:(chart|text)|theme:(midnight|gold|emerald|purple|light)|mtgp:(on|off)|trend:(on|off)|go)$"))
+    app.add_handler(CallbackQueryHandler(button, pattern=r"^(future|checker(:broker|:paste|:supertrend|:removenonwins(:\d+)?)?|cb:(quotex|pocket_option)|br:(quotex|pocket_option)|pay:(70|75|80|90)|back:confidence|payoutback|brokerback|strategyback|strat:(auto|time|trend|reversal|pullback|breakout|pulse|override)|home|noop|topfalcons|strategyday|recommended|recuse|recback|performance|cf:(menu|back|toggletrend|togglepressure|trend|pressure|both)|mon:(both|quotex|pocket_option):(7|14|30):\w+|vipchannel|fm:(otc|real|both)|asset:(currencies|crypto|commodities|stocks|indices|all)|asel:(currencies|crypto|commodities|stocks|indices)|asset:sel|assetback|fa|fman|pg:\d+|mp:\d+|msa|mcl|mdone|fsp|fs3|fc:(70|75|80|85)|fmt|fh:(15|20|30|45)|refresh|saved|sl:\d+|chan|chdis|postch|adm|adm:\w+|adm:backup:(data|candles)|live|livego|livecancel|livemode:(chart|text)|livetheme:(midnight|gold|emerald|purple|light)|livestop:\d+|livepartial:\d+|pnl|pnl:\w+|fp:(otc|real|both):\d+|adm:diag)$"))
     app.add_handler(MessageHandler((filters.TEXT | filters.FORWARDED) & ~filters.COMMAND, on_text))
     # First scan ~3s after the next minute boundary, then every 60s
     first = 60 - (time.time() % 60) + 3
