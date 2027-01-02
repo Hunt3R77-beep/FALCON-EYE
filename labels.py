@@ -9,6 +9,7 @@ import logging
 import os
 
 from telegram import InputFile, InputSticker, MessageEntity
+from telegram.error import BadRequest
 
 import storage
 
@@ -143,7 +144,7 @@ async def send(bot, kind: str, chat_id, text: str, item: dict, photo=None, plain
         if photo is not None and len(value.encode("utf-16-le")) // 2 > 1024:
             return await post(text, None)
         message = await post(value, entities)
-    except Exception:
+    except BadRequest:
         log.warning("Labelled message refused; sending plain text", exc_info=True)
         return await post(text, None)
     kept = message.caption_entities if photo is not None else message.entities
