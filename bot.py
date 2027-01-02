@@ -38,6 +38,7 @@ import deep_scan
 import micro_scan
 import falcon_backtest
 import pair_filter
+import labels
 import supertrend  # noqa: E402
 import live  # noqa: E402
 import monitor  # noqa: E402
@@ -240,7 +241,11 @@ async def scan(context: ContextTypes.DEFAULT_TYPE) -> None:
 # ---------- Commands ----------
 def btn(text: str, data: str, style: str | None = None) -> InlineKeyboardButton:
     """style: 'primary' | 'success' | 'danger' (best-effort colour; older clients ignore it)."""
-    return InlineKeyboardButton(text, callback_data=data, api_kwargs={"style": style} if style else None)
+    extra = {"style": style} if style else {}
+    icon = None if data.startswith("adm") else labels.button_icon(style)   # admin buttons never depend on it
+    if icon:
+        extra["icon_custom_emoji_id"] = icon
+    return InlineKeyboardButton(text, callback_data=data, api_kwargs=extra or None)
 
 
 def parse_grant_request(text: str) -> tuple[list[int], int | None] | None:
@@ -563,6 +568,7 @@ def admin_markup() -> InlineKeyboardMarkup:
         [btn("➕ Grant Access", "adm:grant", "success"), btn("➖ Revoke Access", "adm:revoke", "danger")],
         [maintenance_button],
         [btn("📉 Pair Stats", "adm:pairs", "primary")],
+        [btn("✨ Shining Labels", "adm:labels", "primary")],
         [btn("📡 Feed / Socket Status", "adm:feed", "primary")],
         [btn("🩺 Diagnose Real Market", "adm:diag", "primary")],
         [btn("🔒 Toggle VIP-only", "adm:vip", "primary"), btn("📈 Backtest", "adm:bt", "primary")],
@@ -1456,7 +1462,7 @@ def schedule_mtg_check(app, sid: int, idx: int, it: dict) -> None:
     delay = (due - signals.now_feed()).total_seconds()
     if delay > 0 and not it.get("ignored"):      # nothing to advise on an AVOID signal
         app.job_queue.run_once(mtg_direction_job, delay, data={"sid": sid, "idx": idx},
-                               name=f"mtgdir:{sid}:{idx}", job_kwargs={"misfire_grace_time": 3})
+                               name=f"mtgdir:{sid}:{idx}", job_kwargs={"misfire_grace_time": 5})
 
 
 async def mtg_direction_job(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1586,6 +1592,11 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         except Exception:
             # Keep the already scheduled direction if the latest feed check fails.
             log.exception("Pulse Supertrend refresh failed before live post for session %s signal %s", sid, idx)
+    if (sess.get("meta") or {}).get("trend_check") and not it.get("pressure_done"):
+        await update_banner(context.bot, sid, hide=True)
+        if await against_trend(context, sess, it):   # checked first: pressure may still flip a confirmed signal
+            live.set_status(sid, idx, "cancelled")   # scanning carries on for the next slot
+            return
     if it.get("confirm_pressure") and not it.get("pressure_done"):     # latest reading, as it posts
         original = str(it["side"]).upper()
         side, buyers, report = await pressure_check(context, it)
@@ -1599,10 +1610,6 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             schedule_live(context.application, sid, idx)
             return
     await update_banner(context.bot, sid, hide=True)
-    if (sess.get("meta") or {}).get("trend_check"):
-        if await against_trend(context, sess, it):
-            live.set_status(sid, idx, "cancelled")   # scanning carries on for the next slot
-            return
     if it.get("pressure_done"):
         try:
             buyers, side, original = it.get("buy_pct"), str(it["side"]).upper(), it.get("checked_side")
@@ -1610,8 +1617,11 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 await context.bot.send_message(
                     sess["user_id"], f"🔎 Pressure check · {it['name']}: {it.get('pressure_report')}")
             else:
+                against = 100 - buyers if original == "CALL" else buyers
                 result = (f"🔄 FLIPPED  {original} → {side}" if side != original
                           else f"✅ DIRECTION  {side} (unchanged)")
+                if side == original and against >= FLIP_PRESSURE_PERCENT:
+                    result += "\nNot flipped: candle colour, body and wick did not all agree"
                 await context.bot.send_message(
                     sess["channel_id"],
                     f"🔎 PRESSURE CHECK\n{signals.LINE}\nASSET    {it['name'].upper()}\n"
@@ -1654,7 +1664,7 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             caption = add_first_trade_amount(caption, sess, it)
             if ignored or (sess.get("meta") or {}).get("message_mode") == "text":
                 check_advance_notice(it)
-                await context.bot.send_message(sess["channel_id"], caption)
+                await labels.send(context.bot, "signal", sess["channel_id"], caption, it)
             else:
                 try:
                     payload = await feed.api_get(context.application.bot_data["session"], "/candles",
@@ -1664,14 +1674,13 @@ async def live_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                         raise ValueError("feed returned no usable OHLC candles")
                     photo = await asyncio.to_thread(chart.render_signal_chart, candles, it, sess)
                     check_advance_notice(it)
-                    await context.bot.send_photo(sess["channel_id"], photo=InputFile(photo, filename="falcon-eye-signal.png"),
-                                                 caption=caption)
+                    await labels.send(context.bot, "signal", sess["channel_id"], caption, it, photo)
                 except AdvanceNoticeExpired:
                     raise
                 except Exception:
                     log.exception("live chart image unavailable; sending text signal for session %s signal %s", sid, idx)
                     check_advance_notice(it)
-                    await context.bot.send_message(sess["channel_id"], caption)
+                    await labels.send(context.bot, "signal", sess["channel_id"], caption, it)
             live.set_status(sid, idx, "sent")
             if (sess.get("meta") or {}).get("mtg_check"):      # optional, chosen before Start
                 schedule_mtg_check(context.application, sid, idx, it)
@@ -1789,14 +1798,12 @@ async def result_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 and not result_candles[["open", "close"]].dropna().empty):
             try:
                 photo = await asyncio.to_thread(chart.render_signal_chart, result_candles, result_item, sess, True)
-                await context.bot.send_photo(sess["channel_id"],
-                                             photo=InputFile(photo, filename="falcon-eye-result.png"),
-                                             caption=caption)
+                await labels.send(context.bot, "result", sess["channel_id"], caption, result_item, photo)
             except Exception:
                 log.exception("live result chart unavailable; sending text result for session %s signal %s", sid, idx)
-                await context.bot.send_message(sess["channel_id"], caption)
+                await labels.send(context.bot, "result", sess["channel_id"], caption, result_item)
         else:
-            await context.bot.send_message(sess["channel_id"], caption)
+            await labels.send(context.bot, "result", sess["channel_id"], caption, result_item)
         wait_sticker = live.LIVE_STICKERS.get("wait_next")
         session_continues = not live.session_complete(sid)
         if wait_sticker and session_continues:
@@ -2726,8 +2733,6 @@ def pressure_on(meta) -> bool:
 
 
 def pressure_label(meta) -> str:
-    if meta.get("scan_mode") == "falcon":
-        return "Pressure: auto-tested"
     return f"Pressure {'ON' if pressure_on(meta) else 'OFF'}"
 
 
@@ -2799,8 +2804,7 @@ _falcon_cache: dict[int, dict] = {}      # session id -> {"built", "running", "d
 
 
 def falcon_trend(frame):
-    import backtest
-    return backtest.sig_supertrend(frame, period=10, multiplier=3)
+    return supertrend.compute(frame)["direction"]          # the same line the Trend Check reads
 
 
 def ensure_falcon_backtest(context, sid: int, meta: dict) -> dict:
@@ -2847,7 +2851,7 @@ async def build_falcon_backtest(context, sid: int, meta: dict, cache: dict) -> N
     """Test all pairs at the selected payout; a pair can be scanned as soon as its own test is done."""
     try:
         session, broker = context.application.bot_data["session"], meta["broker"]
-        use_trend, gap = bool(meta.get("trend_check")), entry_gap(meta)
+        use_trend, gap, pressure = bool(meta.get("trend_check")), entry_gap(meta), bool(meta.get("pressure"))
         markets = await feed.get_open_markets(session, broker)
         pairs = [m["symbol"] for m in live_market_pairs(markets, meta)]
         cache["total"] = len(pairs)
@@ -2865,8 +2869,9 @@ async def build_falcon_backtest(context, sid: int, meta: dict, cache: dict) -> N
                     extra["Auto Heatmap"] = heat_sides(broker, pair, frame, cache["heat"][pair])
                 except Exception:
                     log.warning("Falcon: heatmap replay failed for %s", pair, exc_info=True)
-            return {lead: falcon_backtest.strong_setups(
-                        falcon_backtest.run(frame, falcon_trend, lead, extra), use_trend)
+            return {lead: [row for row in falcon_backtest.strong_setups(
+                        falcon_backtest.run(frame, falcon_trend, lead, extra, flip_at=FLIP_PRESSURE_PERCENT / 100,
+                                            min_body=FLIP_MIN_BODY), use_trend) if row[2] == pressure]
                     for lead in range(2, gap + 2)}
 
         for pair in pairs:
@@ -3312,16 +3317,20 @@ async def live_session_button(update: Update, context: ContextTypes.DEFAULT_TYPE
                    InlineKeyboardMarkup([
             [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
             [btn("Back", "lsess:auto", "danger")]]))
-    elif (action == "pr" and "scan_mode" in state) or (action == "falcon" and "min_payout" in state):
-        if action == "falcon":
-            for key in ("pair_mode", "entry_window", "pro_window", "confirmations", "partial_minutes"):
-                state.pop(key, None)
-            state.update(scan_mode="falcon", pressure=False)
-        else:
-            state["pressure"] = parts[2] == "on" and state["scan_mode"] != "falcon"
-        back = (f"lsess:{state['scan_mode']}" if state["scan_mode"] in ("deep", "micro") else
-                f"lsess:confirm:{state['confirmations']}" if state["scan_mode"] == "advance" and
-                state.get("confirmations") in (3, 4, 5) else "lsess:auto")
+    elif action == "falcon" and "min_payout" in state:
+        for key in ("pair_mode", "entry_window", "pro_window", "confirmations", "partial_minutes", "pressure"):
+            state.pop(key, None)
+        state["scan_mode"] = "falcon"
+        await show(q, "🦅 Falcon Eye Scan · Select pressure mode\n"
+                      "ON: flips CALL/PUT when pressure, colour, body and wick all oppose it.\n"
+                      "OFF: the tested setup direction alone.",
+                   InlineKeyboardMarkup([
+            [btn("Pressure ON", "lsess:pr:on", "success"), btn("Pressure OFF", "lsess:pr:off", "primary")],
+            [btn("Back", "lsess:auto", "danger")]]))
+    elif action == "pr" and "scan_mode" in state:
+        state["pressure"] = parts[2] == "on"
+        back = (f"lsess:{state['scan_mode']}" if state["scan_mode"] in ("deep", "micro", "falcon") else
+                f"lsess:confirm:{state['confirmations']}" if state["scan_mode"] == "advance" else "lsess:auto")
         def gap_button(n, name):                 # 1 = no gap: the next candle
             on = state.get("entry_window") == n
             return btn(name + (" ✅" if on else ""), f"lsess:gap:{n}", "success" if on else "primary")
@@ -3509,7 +3518,7 @@ LIVE_MIN_SAMPLES = 5        # so that 1 of 1 cannot count as 100%
 LIVE_GAP_MINUTES = 3        # minimum time between two entries
 LIVE_HORIZON_MINUTES = 3    # a setup must start within this many minutes of the earliest free one
 PRESSURE_SECONDS = 5        # how often a waiting signal's direction is re-read
-SIGNAL_LEAD = 37             # start sending here, so it lands in the channel about 35 s before entry
+SIGNAL_LEAD = 40             # start sending here, so it lands in the channel about 35 s before entry
 POST_LEAD = SIGNAL_LEAD
 STRONG_MIN_NOTICE = max(int(os.getenv("LIVE_STRONG_MIN_NOTICE", "20")), live.LATE_GRACE + 5)  # seconds
 _auto_scan_locks: dict[int, asyncio.Lock] = {}
@@ -4232,7 +4241,7 @@ async def timed_live_scan(context, sid, meta):
         for idx in live.append_signals(sid, [signal]):
             live.update_item(sid, idx, **({"falcon_scan": True, "falcon_setup": tested} if falcon else {"micro_scan": True} if micro else {"deep_scan": True} if deep else {"advance_scan": True}),
                              confirm_pressure=bool(meta.get("pressure")), indicator_votes=votes,
-                             **({"falcon_setup": tested} if tested else {}),
+                             **({"falcon_setup": tested} if tested and not falcon else {}),
                              post_at=(entry - timedelta(seconds=SIGNAL_LEAD)).isoformat())
             schedule_live(context.application, sid, idx)
             note = ("Pressure is checked before it posts." if meta.get("pressure")
@@ -4523,6 +4532,8 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await show(q, admin_text(), admin_markup())
     elif data == "adm:pairs":
         await show(q, pair_filter.report(), ADMIN_BACK)
+    elif data.startswith("adm:labels"):
+        await labels_panel(context, q, user.id, data)
     elif data == "adm:restart":
         await show(q, "♻️ Restart the bot?\nIt goes offline for a short time. Live sessions resume after it starts.",
                    InlineKeyboardMarkup([[btn("Yes, restart", "adm:restartok", "danger"), btn("Cancel", "adm", "primary")]]))
@@ -5143,6 +5154,42 @@ async def pair_shadow_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         await pair_filter.score_shadows(context.application.bot_data["session"])
     except Exception:
         log.warning("Couldn't score held-back signals", exc_info=True)
+
+
+async def labels_panel(context, q, uid: int, data: str) -> None:
+    """Admin screen for the animated custom-emoji labels."""
+    note = ""
+    try:
+        if data == "adm:labelsinstall":
+            await labels.install(context.bot, uid)
+            note = "✅ Label pack installed."
+        elif data == "adm:labelschan" and labels.installed():
+            labels.save(channel=not labels.state().get("channel"))
+        elif data == "adm:labelsbtn" and labels.installed():
+            if not labels.state().get("buttons"):           # prove Telegram accepts an icon before using it
+                await context.bot.send_message(uid, "Button icon test", reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("Test", callback_data="noop", api_kwargs={
+                        "style": "success", "icon_custom_emoji_id": labels.state()["ids"]["success"][0]})]]))
+            labels.save(buttons=not labels.state().get("buttons"))
+        elif data == "adm:labelstest" and labels.installed():
+            sample = {"side": "PUT", "name": "EUR/AUD (OTC)", "strategy": "trend", "result": "WIN"}
+            for kind in ("signal", "result"):
+                value, entities = labels.compose(kind, "Entry: 10:15 · Expiry: 1 min", sample)
+                await context.bot.send_message(uid, value, entities=entities)
+    except Exception as exc:
+        log.warning("Labels action failed", exc_info=True)
+        note = f"⚠️ Telegram refused: {html.escape(str(exc))[:200]}"
+    on = lambda key: "ON" if labels.state().get(key) else "OFF"
+    await show(q, "✨ SHINING LABELS\n"
+                  f"Pack: {'installed' if labels.installed() else 'not installed'}\n"
+                  f"Channel messages: {on('channel')} (needs a Fragment username for the bot)\n"
+                  f"Button icons: {on('buttons')} (needs your Telegram Premium)\n{note}",
+               InlineKeyboardMarkup([
+                   [btn("1. Install pack", "adm:labelsinstall", "success")],
+                   [btn("2. Send me a test", "adm:labelstest", "primary")],
+                   [btn(f"Channel messages: {on('channel')}", "adm:labelschan", "primary")],
+                   [btn(f"Button icons: {on('buttons')}", "adm:labelsbtn", "primary")],
+                   [btn("Back", "adm", "danger")]]))
 
 
 async def post_init(app: Application) -> None:

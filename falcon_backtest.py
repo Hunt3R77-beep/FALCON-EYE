@@ -59,8 +59,22 @@ def directions(data: pd.DataFrame, trend: pd.Series) -> dict:
     return out
 
 
+def _flip(data: pd.DataFrame, i, s, flip_at: float, min_body: float):
+    """The live pressure rule: flip only if pressure, colour, body and wick all oppose the signal."""
+    o, h, l, c = (data[k].to_numpy()[i] for k in ("open", "high", "low", "close"))
+    span = h - l
+    safe = np.where(span > 0, span, 1.0)
+    call = s == 1
+    buyers = (c - l) / safe
+    upper, lower = (h - np.maximum(o, c)) / safe, (np.minimum(o, c) - l) / safe
+    flip = ((s != 0) & (span > 0) & (np.where(call, 1 - buyers, buyers) >= flip_at - 1e-9)
+            & np.where(call, c < o, c > o) & (np.abs(c - o) / safe >= min_body - 1e-9)
+            & np.where(call, upper >= lower - 1e-9, lower >= upper - 1e-9))
+    return np.where(flip, -s, s)
+
+
 def run(frame: pd.DataFrame, trend_of, lead: int = 2, extra: dict | None = None, hours: int = HOURS,
-        flip_at: float = 0.65) -> dict:
+        flip_at: float = 0.65, min_body: float = 0.40) -> dict:
     """{(strategy, pressure, trend): [trades, direct, won incl. MTG 1, first-half trades, first-half won]}.
 
     `lead` is the distance from the last closed candle to the entry candle (2 = next candle)."""
@@ -89,8 +103,7 @@ def run(frame: pd.DataFrame, trend_of, lead: int = 2, extra: dict | None = None,
         for pressure in (False, True):
             s = side[i].astype(int)
             if pressure:
-                against = np.where(s == 1, 1 - buyers[i], buyers[i])
-                s = np.where((s != 0) & (span[i] > 0) & (against >= flip_at - 1e-9), -s, s)
+                s = _flip(data, i, s, flip_at, min_body)
             direct = colour[i + lead] == s
             won = direct | (colour[i + lead + 1] == s)
             for use_trend in (False, True):
@@ -133,13 +146,9 @@ def pick(frame: pd.DataFrame | None, running: pd.Timestamp, entry, tables: dict,
     trend = trend_of(data)
     now = directions(data, trend)
     last, t = data.iloc[-1], np.sign(trend.iloc[-1])
-    span = last["high"] - last["low"]
     for _, name, pressure, n, total, direct in tables[lead]:
         side = int(now[name][-1]) if name in now else (extra_now or {}).get(name, 0)
-        if side and pressure and span > 0:
-            buyers = (last["close"] - last["low"]) / span
-            if (1 - buyers if side == 1 else buyers) >= flip_at - 1e-9:
-                side = -side
+        # no flip here: with Pressure ON the live check does it on the running candle as the signal posts
         if not side or (use_trend and t == -side):
             continue
         return ("CALL" if side == 1 else "PUT"), {"strategy": name, "pressure": pressure, "trades": n,
