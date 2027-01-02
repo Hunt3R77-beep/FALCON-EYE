@@ -308,6 +308,16 @@ def _price(value) -> str:
         return "—"
 
 
+def client_lines(sess: dict | None) -> list[str]:
+    """The session owner's Telegram @username, as one message line (none if they have no username)."""
+    try:
+        import accounts
+        username = (accounts.get((sess or {}).get("user_id")) or {}).get("username")
+    except Exception:
+        return []
+    return [f"👤 @{str(username).lstrip('@')}"] if username else []
+
+
 def format_result(it: dict, sess: dict, mm_lines: list[str] | None = None) -> str:
     t = tally(sess)
     entry = signals.feed_to_display(datetime.fromisoformat(it["entry"]))
@@ -339,7 +349,7 @@ def format_result(it: dict, sess: dict, mm_lines: list[str] | None = None) -> st
               f"🎯 WIN RATE  {_rate(t['wins'], t['wins'] + t['losses'])}", *session_run_lines(sess)]
     if mm_lines:
         lines += [signals.LINE, "💰 FALCON MM · NEXT TRADE", *mm_lines]
-    lines += [f"👤 Owner: {OWNER}", f"🕊 {signals.BOT_NAME}"]
+    lines += [*client_lines(sess), f"🕊 {signals.BOT_NAME}"]
     return "\n".join(lines)
 
 
@@ -450,7 +460,7 @@ def format_message(it: dict, sess: dict | None = None) -> str:
         return "\n".join(["⚠️ AVOID SIGNAL", signals.LINE, f"ASSET    {it['name'].upper()}",
                           f"PAYOUT   {float(it.get('payout') or 0):.0f}%",
                           f"ENTRY    {entry.strftime('%I:%M %p')} ({signals.tz_label()})",
-                          f"BROKER   {_broker_name(it)}", "Payout below 80%", signals.LINE, f"👤 Owner: {OWNER}", f"🕊 {signals.BOT_NAME}"])
+                          f"BROKER   {_broker_name(it)}", "Payout below 80%", signals.LINE, *client_lines(sess), f"🕊 {signals.BOT_NAME}"])
     lines = ["👑 FALCON EYE SIGNAL", f"╔════════════════════════════╗",
              f"║  {icon}  {side}  {action}  ║", f"╚════════════════════════════╝",
              ("📥 ENTER AT THE TIME BELOW · 1-STEP MTG" if it.get("advance_scan") or it.get("deep_scan") or it.get("micro_scan")
@@ -476,5 +486,5 @@ def format_message(it: dict, sess: dict | None = None) -> str:
         lines.append(f"CONFIDENCE  {meta['conf']}%+")
     if signals.SHOW_STATS:
         lines += [signals.LINE, *meta.get("stats", [])]
-    lines += [signals.LINE, "⚠️ PLACE TRADE AT THE ENTRY TIME", f"👤 Owner: {OWNER}", f"🕊 {signals.BOT_NAME}"]
+    lines += [signals.LINE, "⚠️ PLACE TRADE AT THE ENTRY TIME", *client_lines(sess), f"🕊 {signals.BOT_NAME}"]
     return "\n".join(lines)
