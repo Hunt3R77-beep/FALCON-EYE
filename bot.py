@@ -1411,6 +1411,7 @@ def schedule_live(app, sid: int, idx: int) -> None:
     app.job_queue.run_once(live_job, when=live.delay_for(it, signals.now_feed()),
                            data={"sid": sid, "idx": idx}, name=f"live:{sid}:{idx}",
                            job_kwargs={"misfire_grace_time": None})   # run late rather than never
+    prepare_live_chart(app, sid, idx)
     if it.get("pressure_only"):
         app.job_queue.run_repeating(pressure_watch_job, interval=PRESSURE_SECONDS, first=1,
                                     data={"sid": sid, "idx": idx}, name=f"pressure:{sid}:{idx}")
@@ -1561,6 +1562,78 @@ async def against_trend(context, sess: dict, it: dict) -> bool:
 
 
 _posting_signals = set()
+_live_charts = {}
+_chart_render_slot = asyncio.Semaphore(1)
+_background_posts = set()
+
+
+def background_post(coro):
+    task = asyncio.create_task(coro)
+    _background_posts.add(task)
+
+    def finished(done):
+        _background_posts.discard(done)
+        if not done.cancelled() and done.exception():
+            log.warning("Background channel task failed: %s", done.exception())
+
+    task.add_done_callback(finished)
+    return task
+
+
+def live_chart_key(item, sess):
+    return (item.get("side"), item.get("payout"), item.get("mtg_side"),
+            (sess.get("meta") or {}).get("chart_theme"),
+            bool((sess.get("meta") or {}).get("trend_check")))
+
+
+def prepare_live_chart(app, sid, idx):
+    """Start chart work ahead of the scheduled post without blocking it."""
+    sess, item = live.get(sid), live.item(sid, idx)
+    if not sess or not item or (sess.get("meta") or {}).get("message_mode") == "text":
+        return None
+    if item.get("ignored"):
+        return None
+    key = (sid, idx)
+    signature = live_chart_key(item, sess)
+    cached = _live_charts.get(key)
+    if cached and cached[0] == signature:
+        return cached[1]
+
+    async def render():
+        try:
+            broker = item.get("broker", "quotex")
+            payload = await asyncio.wait_for(
+                feed.api_get(app.bot_data["session"], "/candles",
+                             pair=item["pair"], count=60, broker=broker), 8)
+            candles = feed.parse_candles(payload, broker)
+            if candles is None or candles[["open", "close"]].dropna().empty:
+                raise ValueError("feed returned no usable OHLC candles")
+            async with _chart_render_slot:
+                return await asyncio.to_thread(chart.render_signal_chart, candles, item, sess)
+        except Exception:
+            log.exception("Chart preparation failed for session %s signal %s", sid, idx)
+            return None
+
+    task = background_post(render())
+    _live_charts[key] = (signature, task)
+
+    def expire():
+        if _live_charts.get(key, (None, None))[1] is task:
+            _live_charts.pop(key, None)
+
+    asyncio.get_running_loop().call_later(300, expire)
+    return task
+
+
+async def send_chart_reply(bot, channel, message_id, task, entry, sid, idx):
+    photo = await asyncio.shield(task)
+    if photo is None or signals.now_feed() >= datetime.fromisoformat(entry):
+        return
+    photo.seek(0)
+    await bot.send_photo(channel, photo=InputFile(photo, filename="falcon-eye.png"),
+                         caption="📊 Signal chart", reply_to_message_id=message_id,
+                         allow_sending_without_reply=False)
+    log.info("Chart reply posted for session %s signal %s", sid, idx)
 
 
 class DeliveryUnconfirmed(Exception):
@@ -1568,10 +1641,32 @@ class DeliveryUnconfirmed(Exception):
 
 
 async def hide_post_banner(bot, sid):
+    await update_banner(bot, sid, hide=True)
+
+
+async def send_post_details(bot, sess, item, sticker):
+    """Send optional notices after the signal itself has been delivered."""
     try:
-        await asyncio.wait_for(update_banner(bot, sid, hide=True), 2)
-    except asyncio.TimeoutError:
-        log.warning("Timed out hiding scan banner for session %s", sid)
+        if sticker:
+            await bot.send_sticker(sess["channel_id"], sticker)
+        if not item.get("pressure_done"):
+            return
+        buyers, side, original = item.get("buy_pct"), str(item["side"]).upper(), item.get("checked_side")
+        if buyers is None:
+            await bot.send_message(sess["user_id"], f"🔎 Pressure check · {item['name']}: {item.get('pressure_report')}")
+            return
+        against = 100 - buyers if original == "CALL" else buyers
+        result = (f"🔄 FLIPPED  {original} → {side}" if side != original
+                  else f"✅ DIRECTION  {side} (unchanged)")
+        if side == original and against >= FLIP_PRESSURE_PERCENT:
+            result += "\nNot flipped: candle colour, body and wick did not all agree"
+        await bot.send_message(
+            sess["channel_id"],
+            f"🔎 PRESSURE CHECK\n{signals.LINE}\nASSET    {item['name'].upper()}\n"
+            f"🟢 Buyers {buyers}%  ·  🔴 Sellers {100 - buyers}%\n"
+            f"{item.get('candle_detail') or ''}\n{result}\n{signals.LINE}")
+    except Exception:
+        log.warning("Could not send optional signal details", exc_info=True)
 
 
 async def announce_queued_signal(bot, sid, idx):
@@ -1641,6 +1736,7 @@ async def post_live_signal(context: ContextTypes.DEFAULT_TYPE) -> None:
     sess, it = live.get(sid), live.item(sid, idx)
     if not sess or not it or it["status"] != "pending":
         return                                       # cancelled or already handled
+    background_post(hide_post_banner(context.bot, sid))
     if it.get("pressure_only") and not it.get("pressure_done"):
         if not await wait_for_open_result(sid, idx):
             await finish_check(context.bot, sid)
@@ -1668,7 +1764,6 @@ async def post_live_signal(context: ContextTypes.DEFAULT_TYPE) -> None:
             # Keep the already scheduled direction if the latest feed check fails.
             log.exception("Pulse Supertrend refresh failed before live post for session %s signal %s", sid, idx)
     if (sess.get("meta") or {}).get("trend_check") and not it.get("pressure_done"):
-        await hide_post_banner(context.bot, sid)
         if await against_trend(context, sess, it):   # checked first: pressure may still flip a confirmed signal
             live.set_status(sid, idx, "cancelled")   # scanning carries on for the next slot
             return
@@ -1684,27 +1779,6 @@ async def post_live_signal(context: ContextTypes.DEFAULT_TYPE) -> None:
         if (post_at - signals.now_feed()).total_seconds() > 1:
             schedule_live(context.application, sid, idx)
             return
-    await hide_post_banner(context.bot, sid)
-    if it.get("pressure_done"):
-        try:
-            buyers, side, original = it.get("buy_pct"), str(it["side"]).upper(), it.get("checked_side")
-            if buyers is None:                      # nothing to show members: tell the owner only
-                await asyncio.wait_for(context.bot.send_message(
-                    sess["user_id"], f"🔎 Pressure check · {it['name']}: {it.get('pressure_report')}"), 2)
-            else:
-                against = 100 - buyers if original == "CALL" else buyers
-                result = (f"🔄 FLIPPED  {original} → {side}" if side != original
-                          else f"✅ DIRECTION  {side} (unchanged)")
-                if side == original and against >= FLIP_PRESSURE_PERCENT:
-                    result += "\nNot flipped: candle colour, body and wick did not all agree"
-                await asyncio.wait_for(context.bot.send_message(
-                    sess["channel_id"],
-                    f"🔎 PRESSURE CHECK\n{signals.LINE}\nASSET    {it['name'].upper()}\n"
-                    f"🟢 Buyers {buyers}%  ·  🔴 Sellers {100 - buyers}%\n"
-                    f"{it.get('candle_detail') or ''}\n{result}\n{signals.LINE}"), 2)
-        except Exception:
-            log.warning("Couldn't send the pressure check for session %s", sid, exc_info=True)
-
     meta = sess.get("meta") or {}
     if meta.get("auto_session") and pair_filter.blocked(it.get("broker", "quotex"), it["pair"]):
         pair_filter.add_shadow(it, meta.get("scan_mode") or "list")     # scored silently, not posted
@@ -1718,7 +1792,7 @@ async def post_live_signal(context: ContextTypes.DEFAULT_TYPE) -> None:
             broker = it.get("broker", "quotex")
             try:
                 current = await asyncio.wait_for(
-                    feed.get_all_markets(context.application.bot_data["session"], broker), 4)
+                    feed.get_all_markets(context.application.bot_data["session"], broker), 2)
                 payout = current.get(it["pair"], {}).get("payout_percent")
                 if payout is not None:
                     it["payout"] = float(payout)
@@ -1728,35 +1802,21 @@ async def post_live_signal(context: ContextTypes.DEFAULT_TYPE) -> None:
             ignored = payout_now < 80 and (payout_now > 0 or it["pair"].lower().endswith("_otc"))
             it["ignored"] = ignored
             live.update_item(sid, idx, payout=it.get("payout"), ignored=ignored)
-            check_advance_notice(it)
             side = it["side"].upper()
             trade_sticker = live.LIVE_STICKERS.get(side.lower())
-            if trade_sticker and not ignored and not it.get("advance_scan"):
-                try:
-                    await asyncio.wait_for(context.bot.send_sticker(sess["channel_id"], trade_sticker), 3)
-                except Exception:
-                    log.exception("live direction sticker failed for session %s signal %s", sid, idx)
+            if ignored or it.get("advance_scan"):
+                trade_sticker = None
             caption = live.format_message(it, sess)
             caption = add_first_trade_amount(caption, sess, it)
-            if ignored or (sess.get("meta") or {}).get("message_mode") == "text":
-                check_advance_notice(it)
-                await send_live_signal(context.bot, sess["channel_id"], caption, it)
-            else:
-                photo = None
-                try:
-                    payload = await asyncio.wait_for(
-                        feed.api_get(context.application.bot_data["session"], "/candles",
-                                     pair=it["pair"], count=60, broker=it.get("broker", "quotex")), 5)
-                    candles = feed.parse_candles(payload, it.get("broker", "quotex"))
-                    if candles is None or candles[["open", "close"]].dropna().empty:
-                        raise ValueError("feed returned no usable OHLC candles")
-                    photo = await asyncio.wait_for(asyncio.to_thread(chart.render_signal_chart, candles, it, sess), 5)
-                except Exception:
-                    log.exception("live chart image unavailable; sending text signal for session %s signal %s", sid, idx)
-                check_advance_notice(it)
-                await send_live_signal(context.bot, sess["channel_id"], caption, it, photo)
+            chart_task = None if ignored else prepare_live_chart(context.application, sid, idx)
+            # Deliver the time-sensitive signal before uploading any chart image.
+            message = await send_live_signal(context.bot, sess["channel_id"], caption, it)
             live.set_status(sid, idx, "sent")
             schedule_result(context.application, sid, idx)
+            background_post(send_post_details(context.bot, sess, it, trade_sticker))
+            if chart_task:
+                background_post(send_chart_reply(context.bot, sess["channel_id"], message.message_id,
+                                                 chart_task, it["entry"], sid, idx))
             if (sess.get("meta") or {}).get("mtg_check"):      # optional, chosen before Start
                 schedule_mtg_check(context.application, sid, idx, it)
         except AdvanceNoticeExpired:
@@ -3856,7 +3916,7 @@ async def break_timer_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 # ---- channel banner while the session is scanning: progress bar + animation -------------------------
 BANNER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "falcon_analyzing.mp4")
-BANNER_SECONDS = 5                       # edit interval; faster runs into Telegram's channel limits
+BANNER_SECONDS = 15                      # leave channel capacity for scheduled signal posts
 _banner_locks: dict[int, asyncio.Lock] = {}
 _banner_hold: dict[int, float] = {}      # session id -> do not show until (a result is being posted)
 _scan_percent: dict[int, tuple[int, float]] = {}
@@ -3919,6 +3979,10 @@ async def update_banner(bot, sid: int, hide: bool = False) -> None:
             caption = banner_caption(sid, meta)
             if not message_id:
                 message, is_media = await _send_banner(bot, channel, caption)
+                current = live.get(sid)
+                if not current or not banner_wanted(sid, current):
+                    await bot.delete_message(channel, message.message_id)
+                    return
                 live.update_session_meta(sid, banner_message=message.message_id, banner_media=is_media)
             elif meta.get("banner_media"):
                 try:
